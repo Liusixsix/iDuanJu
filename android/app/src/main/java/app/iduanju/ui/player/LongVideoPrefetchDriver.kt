@@ -65,7 +65,13 @@ internal class LongVideoPrefetchDriver(
             pollJob = scope.launch {
                 while (isActive) {
                     delay(1_000)
-                    runCatching { engine.setPosition(currentAxisPosition()) }
+                    try {
+                        engine.setPosition(currentAxisPosition())
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // Player released or in a bad state between polls; skip this tick.
+                    }
                 }
             }
         }
@@ -80,11 +86,16 @@ internal class LongVideoPrefetchDriver(
         prefetcher = null
     }
 
-    /** Current playhead on the units' axis: seconds for HLS, bytes for MP4 chunks. */
-    private fun currentAxisPosition(): Double {
-        if (timeAxis) return player.currentPosition / 1000.0
-        val duration = player.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: return 0.0
-        return player.currentPosition.toDouble() / duration * totalBytes
+    /**
+     * Current playhead on the units' axis: seconds for HLS, bytes for MP4 chunks.
+     *
+     * Read on [Dispatchers.Main]: ExoPlayer is confined to its application thread, while
+     * this driver runs on IO, so reading the position there crashes with a wrong-thread error.
+     */
+    private suspend fun currentAxisPosition(): Double = withContext(Dispatchers.Main) {
+        if (timeAxis) return@withContext player.currentPosition / 1000.0
+        val duration = player.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: return@withContext 0.0
+        player.currentPosition.toDouble() / duration * totalBytes
     }
 
     private fun usableSpace(): Long =
