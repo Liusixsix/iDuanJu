@@ -189,15 +189,23 @@ final class MusicModuleTests: XCTestCase {
     @MainActor
     func testHomeFeatureTabsCanBeToggledAndRestored() {
         let gate = SourceGate.shared
-        let orig = (gate.showChannelsTab, gate.showMangaTab, gate.showNovelTab, gate.showMusicTab)
+        let orig = (gate.showChannelsTab, gate.showMangaTab, gate.showNovelTab, gate.showMusicTab, gate.showTVBoxTab, gate.enableCMS)
         defer {
             gate.setShowChannelsTab(orig.0)
             gate.setShowMangaTab(orig.1)
             gate.setShowNovelTab(orig.2)
             gate.setShowMusicTab(orig.3)
+            gate.setShowTVBoxTab(orig.4)
+            gate.setEnableCMS(orig.5)
         }
         // Music now lives in the bottom TabBar (not Home's top strip).
         XCTAssertFalse(HomeSource.defaultAll.contains { $0.label == "音乐" })
+
+        // TVBox & CMS are opt-in and default OFF
+        gate.setShowTVBoxTab(false)
+        gate.setEnableCMS(false)
+        XCTAssertFalse(gate.showTVBoxTab)
+        XCTAssertFalse(gate.enableCMS)
 
         gate.setShowMangaTab(false)
         XCTAssertFalse(HomeSource.defaultAll.contains(.manga))
@@ -205,11 +213,15 @@ final class MusicModuleTests: XCTestCase {
         XCTAssertTrue(HomeSource.defaultAll.contains(.manga))
 
         gate.setShowMusicTab(false)
-        XCTAssertEqual(RootTabView.visibleItems(showMusic: gate.showMusicTab, showNovel: false).count, 3)
-        XCTAssertFalse(RootTabView.visibleItems(showMusic: gate.showMusicTab, showNovel: false).contains { $0.id == RootTabView.musicTabId })
+        XCTAssertEqual(RootTabView.visibleItems(showTVBox: false, showMusic: gate.showMusicTab, showNovel: false).count, 3)
+        XCTAssertFalse(RootTabView.visibleItems(showTVBox: false, showMusic: gate.showMusicTab, showNovel: false).contains { $0.id == RootTabView.musicTabId })
+        XCTAssertFalse(RootTabView.visibleItems(showTVBox: false, showMusic: gate.showMusicTab, showNovel: false).contains { $0.id == RootTabView.tvboxTabId })
         gate.setShowMusicTab(true)
-        XCTAssertEqual(RootTabView.visibleItems(showMusic: gate.showMusicTab, showNovel: false).count, 4)
-        XCTAssertTrue(RootTabView.visibleItems(showMusic: gate.showMusicTab, showNovel: false).contains { $0.id == RootTabView.musicTabId })
+        XCTAssertEqual(RootTabView.visibleItems(showTVBox: false, showMusic: gate.showMusicTab, showNovel: false).count, 4)
+        XCTAssertTrue(RootTabView.visibleItems(showTVBox: false, showMusic: gate.showMusicTab, showNovel: false).contains { $0.id == RootTabView.musicTabId })
+        gate.setShowTVBoxTab(true)
+        XCTAssertEqual(RootTabView.visibleItems(showTVBox: true, showMusic: gate.showMusicTab, showNovel: false).count, 5)
+        XCTAssertTrue(RootTabView.visibleItems(showTVBox: true, showMusic: gate.showMusicTab, showNovel: false).contains { $0.id == RootTabView.tvboxTabId })
 
         // Verify direct no-proxy configuration (zero HTTP/HTTPS/SOCKS system proxy).
         let proxyDict = MusicDirectNet.session.configuration.connectionProxyDictionary
@@ -234,6 +246,19 @@ final class MusicModuleTests: XCTestCase {
         XCTAssertEqual(defaults.map(\.key), ["home", "discover", "music", "novel", "profile"])
         XCTAssertEqual(defaults.map(\.id), [0, 2, RootTabView.musicTabId, RootTabView.novelTabId, RootTabView.profileTabId])
         XCTAssertEqual(defaults.map(\.glyph), [.home, .discover, .music, nil, .profile])
+
+        let tvOrder = ["profile", "tvbox", "home"]
+        let labels = ["tvbox": "电视"]
+        let enabled = RootTabView.visibleItems(showTVBox: true, showMusic: false, showNovel: false,
+                                               order: tvOrder, labels: labels)
+        XCTAssertEqual(enabled.map(\.key), ["profile", "tvbox", "home", "discover"])
+        let tv = enabled.first { $0.key == "tvbox" }
+        XCTAssertEqual(tv?.id, RootTabView.tvboxTabId)
+        XCTAssertEqual(tv?.title, "电视")
+        XCTAssertEqual(tv?.glyph, .tvbox)
+        let disabled = RootTabView.visibleItems(showTVBox: false, showMusic: false, showNovel: false,
+                                                order: tvOrder, labels: labels)
+        XCTAssertEqual(disabled.map(\.key), ["profile", "home", "discover"])
 
         // 2. Custom ordering + foreign desktop keys ("comic", "telegram") preservation.
         UserDefaults.standard.set(["home", "comic", "discover", "telegram", "profile"], forKey: SourceGate.bottomTabOrderKey)
