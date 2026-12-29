@@ -229,7 +229,7 @@ struct TVBoxBridgeSection: View {
     }()
 
     var body: some View {
-        DSSection("JAR 桥接", footer: "iOS 不能运行 JAR：由同一局域网里的安卓设备代为运行已信任配置里的 JAR 站点。在安卓端「TVBox 配置 → 局域网桥接」打开开关，把那里的地址和 12 位配对码填到这里；每个请求都用配对码签名，配对码只保存在本机钥匙串。", separatorInset: 58) {
+        DSSection("JAR 桥接", footer: "JAR 站点及类型 2、3 的解析需要同一局域网内兼容 TVBox 桥接的安卓端。此项目自官方 1.0.34 起已移除安卓服务端。仅与可信设备配对，填写其地址和 12 位配对码。", separatorInset: 58) {
             if status.paired && !pairing {
                 device
                 DSRow("解除配对", icon: "minus.circle", role: .destructive) { unpairing = true }.accessibilityIdentifier("tvbox.bridge.unpair")

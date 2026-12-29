@@ -300,7 +300,8 @@ struct TVBoxConfigView: View {
         if !list.isEmpty {
             let on = list.reduce(0) { $0 + (repo.enabled($1.uid) ? 1 : 0) }
             HStack(spacing: 8) {
-                Text("已启用 \(on) / \(list.count)").dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).monospacedDigit()
+                let ready = list.filter { repo.enabled($0.uid) && repo.block($0.site.kind) == nil }.count
+                Text("可运行 \(ready) · 已启用 \(on)/\(list.count)").dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).monospacedDigit()
                 Spacer(minLength: 0)
                 if on < list.count { Button { DS.tick(); store.setAllEnabled(repo.id, list.map(\.uid), true) } label: { MiniButtonLabel(title: "全部启用") }.accessibilityIdentifier("tvbox.enableAll") }
                 if on > 0 {
@@ -414,6 +415,9 @@ private struct TVBoxSiteRow: View {
             TVBoxKindBadge(kind: ref.site.kind).frame(minWidth: 44, alignment: .leading)
         } trailing: {
             TVBoxLatency(uid: ref.uid, meters: meters)
+            if block == nil && isOn {
+                TVBoxProbeButton(ref: ref)
+            }
             DSSwitchControl(isOn: $isOn, label: "启用 \(ref.site.name)").accessibilityIdentifier("tvbox.enable.\(ref.site.key)")
         }
     }

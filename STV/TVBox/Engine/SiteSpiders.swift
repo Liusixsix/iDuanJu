@@ -4,7 +4,7 @@ import Foundation
 final class CmsSpider: Spider {
     private let site: TVBoxSite
     private let http: TVBoxHttp
-    private let detailAc: String
+    private var detailAc: String
     private let tag = NSObject()
 
     init(_ site: TVBoxSite, _ http: TVBoxHttp) {
@@ -15,7 +15,15 @@ final class CmsSpider: Spider {
 
     private func get(_ q: [(String, String)]) throws -> String {
         guard TVBoxUrl.target(site.api) != nil else { throw ProviderError.invalid("采集接口地址无效") }
-        return try Self.decode(http.text(TVBoxUrl.withQuery(site.api, q), headers: site.headers, timeoutMs: site.timeoutMs, tag: tag)).toString()
+        let text = try http.text(TVBoxUrl.withQuery(site.api, q), headers: site.headers, timeoutMs: site.timeoutMs, tag: tag)
+        let result = try Self.decode(text)
+        if text.withoutBOM.trimmed.hasPrefix("<"), detailAc != "videolist" {
+            detailAc = "videolist"
+            if q.contains(where: { $0 == ("ac", "detail") }) {
+                return try get(q.map { $0.0 == "ac" ? ("ac", detailAc) : $0 })
+            }
+        }
+        return result.toString()
     }
 
     func homeContent(filter: Bool) throws -> String { try get([("ac", "list")]) }
@@ -45,13 +53,17 @@ final class CmsSpider: Spider {
     private static let declaration = TVBoxRegex("^<\\?xml[^>]*\\?>", .caseInsensitive)
 
     static func decode(_ body: String) throws -> JSONObject {
-        let t = body.withoutBOM
+        let t = body.withoutBOM.trimmed
         let parsed: JSONObject?
         // the text is decoded already: a declared legacy encoding would be applied a second time
         if t.hasPrefix("<") { parsed = CMSXML.decode(Data(declaration.replace(t) { _ in "" }.utf8)).map { JSONObject($0) } }
         else { parsed = LenientJson.objectOrNull(t) }
         guard let o = parsed else { throw ProviderError.upstream("站点没有返回有效的 CMS JSON / XML") }
-        if o.has("code"), !o.has("list"), !o.has("class"), !["1", "200"].contains(o.string("code")) { throw ProviderError.upstream("站点：" + o.string("msg").nonEmptyOr("请求失败")) }
+        let code = o.string("code").trimmed
+        let hasData = o.optJSONArray("list")?.isEmpty == false || o.optJSONArray("class")?.isEmpty == false
+        if o.has("code"), !["1", "200"].contains(code), !(code == "0" && hasData) {
+            throw ProviderError.upstream("站点：" + o.string("msg").nonEmptyOr("请求失败"))
+        }
         return o
     }
 }

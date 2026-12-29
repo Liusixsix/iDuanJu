@@ -1141,16 +1141,7 @@ struct DramaDetailView: View {
 
     private var availableSwitchTargets: [DramaSource] {
         guard !series.source.isLivePlugin, detail?.isLive != true else { return [] }
-        var list = SourceGate.shared.vodSwitchSources
-        if SourceGate.shared.showTVBoxTab, let repo = TVBoxStore.shared.activeRepo {
-            let tvb = TVBoxStore.shared.visibleSites(repo, adult: SourceGate.shared.unlocked)
-                .filter { $0.site.searchable && repo.block($0.site.kind) == nil }
-                .map { DramaSource.tvbox($0.uid) }
-            for s in tvb where !list.contains(s) {
-                list.append(s)
-            }
-        }
-        return list.filter { $0 != series.source }
+        return RestoredSourceSearch.switchTargets(excluding: series.source)
     }
 
     private var canSwitchSource: Bool {
@@ -1424,20 +1415,7 @@ private struct DetailSourceSwitchSheet: View {
 
     private func runSearch() async {
         let kw = currentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        var allSources = SourceGate.shared.vodSwitchSources
-        if SourceGate.shared.showTVBoxTab, let repo = TVBoxStore.shared.activeRepo {
-            let tvb = TVBoxStore.shared.visibleSites(repo, adult: SourceGate.shared.unlocked)
-                .filter { $0.site.searchable && repo.block($0.site.kind) == nil }
-                .map { DramaSource.tvbox($0.uid) }
-            for s in tvb where !allSources.contains(s) {
-                allSources.append(s)
-            }
-        }
-        let targets = Array(
-            allSources
-                .filter { $0 != currentSeries.source }
-                .prefix(12)
-        )
+        let targets = RestoredSourceSearch.switchTargets(excluding: currentSeries.source)
         totalSources = targets.count
         searchedCount = 0
         guard !kw.isEmpty, !targets.isEmpty else {

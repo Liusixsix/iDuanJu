@@ -1292,6 +1292,67 @@ final class TVBoxEngineTests: XCTestCase {
         XCTAssertEqual(v.streams.first?.headers["Referer"], "j1")
     }
 
+    func testCMSRejectsDowngradeAndProbesWithoutDownloading() async throws {
+        TVBoxStub.routes["/downgrade"] = { _ in .init(code: 302, headers: ["Location": "http://site.example/video"]) }
+        TVBoxStub.routes["/video"] = { req in
+            XCTAssertEqual(req.httpMethod, "HEAD")
+            XCTAssertEqual(req.value(forHTTPHeaderField: "Referer"), "https://player.example/")
+            return .init(code: 200, headers: ["Content-Type": "video/mp4"])
+        }
+        let restricted = TVBoxNet.Scope(net, NetRules(httpsOnly: true))
+        XCTAssertThrowsError(try restricted.execute(NetRequest(url: "https://site.example/downgrade"))) {
+            XCTAssertTrue($0.localizedDescription.contains("HTTP 跳转"))
+        }
+        let stream = HGStream(url: at("/video"), key: "", kind: .mp4Clear, headers: ["Referer": "https://player.example/"])
+        let message = try await SourceProbe.check(stream, net: net)
+        XCTAssertTrue(message.contains("video/mp4"), message)
+    }
+
+    @MainActor func testRetryKeepsHitsAndSkipsDisabledSites() async throws {
+        let good = Counter(), retry = Counter(), off = Counter()
+        let answer = #"{"list":[{"vod_id":"1","vod_name":"电影"}]}"#
+        TVBoxStub.routes["/good"] = { _ in good.add(); return .init(body: answer) }
+        TVBoxStub.routes["/retry"] = { _ in retry.add() == 1 ? .init(code: 503) : .init(body: answer) }
+        TVBoxStub.routes["/off"] = { _ in off.add(); return .init(code: 403) }
+        let entries = ["good", "retry", "off"].map { key in
+            #"{"key":"\#(key)","name":"\#(key)","type":4,"api":"\#(at("/" + key))"}"#
+        }
+        let uids = try use(#"{"sites":[\#(entries.joined(separator: ","))]}"#)
+        let search = VodSearch(engine: engine)
+        func finish() async throws {
+            for _ in 0..<200 where search.loading { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertFalse(search.loading)
+        }
+        search.scope(true, query: "电影", current: "", searchable: Array(uids.values))
+        try await finish()
+        XCTAssertEqual(search.count, 1)
+        XCTAssertEqual(Set(search.failures.map(\.site)), ["retry", "off"])
+        search.retryFailed(allowed: try ["good", "retry"].map { try XCTUnwrap(uids[$0]) })
+        try await finish()
+        XCTAssertEqual([good.value, retry.value, off.value], [1, 2, 1])
+        XCTAssertEqual(search.count, 2)
+        XCTAssertEqual(search.failed, 0)
+        XCTAssertEqual(search.done, search.total)
+    }
+
+    func testRestoredSearchFlagsAndInvalidHome() async throws {
+        TVBoxStub.routes["/flags"] = { req in
+            let q = TVBoxStub.query(req)
+            if q["wd"] != nil {
+                XCTAssertEqual(q["quick"], "false")
+                return .init(body: #"{"list":[{"vod_id":"1","vod_name":"结果"}]}"#)
+            }
+            return .init(body: #"{"code":200,"msg":"无首页"}"#)
+        }
+        let config = #"{"sites":[{"key":"t","name":"T","type":4,"quickSearch":0,"api":"\#(at("/flags"))"}]}"#
+        let uid = try XCTUnwrap(try use(config)["t"])
+        var hits: [SearchHit] = []
+        for await hit in engine.searchAll([uid], "测试") { hits.append(hit) }
+        XCTAssertEqual(hits.first?.items.map(\.title), ["结果"])
+        let message = await failure { _ = try await self.engine.latency(uid) }
+        XCTAssertTrue(message.contains("无有效首页数据"), message)
+    }
+
     func testLatencyMeasurementsStream() async throws {
         TVBoxStub.routes["/t4"] = { _ in .init(body: #"{"class":[{"type_id":"1","type_name":"类"}]}"#) }
         let u = try use("{\"sites\":[{\"key\":\"t\",\"name\":\"T\",\"type\":4,\"api\":\"\(at("/t4"))\"},{\"key\":\"n\",\"name\":\"N\",\"type\":4,\"api\":\"\(at("/none"))\"}]}")

@@ -8,6 +8,7 @@ struct NetRules: Equatable {
     var headers: [TVBoxHeaderRule] = []
     /// Private ranges are reachable only when the config itself lives there or the user allowed LAN access.
     var allowPrivate = false
+    var httpsOnly = false
 }
 
 /// Threads for the few blocking jobs (DNS guard, canned or blocking HTTP seams): own pool, so GCD is never starved.
@@ -419,6 +420,10 @@ final class TVBoxNet {
         private func open(_ raw: String) {
             guard let net else { abort(URLError(.cancelled)); return }
             guard let t = TVBoxUrl.target(raw) else { abort(TVBoxIOError("地址无效：\(raw.prefix(120))")); return }
+            if rules.httpsOnly, t.url.scheme != "https" {
+                abort(TVBoxIOError("该采集站未允许 HTTP 跳转"))
+                return
+            }
             let port = t.url.port ?? (t.url.scheme == "https" ? 443 : 80)
             let own: Bool
             var name = t.host

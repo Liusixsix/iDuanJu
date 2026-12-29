@@ -611,6 +611,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         var next = min(i, target.count - 1)
         if old.indices.contains(i), target.count != old.count,
            let same = target.firstIndex(where: { $0.title == old[i].title }) { next = same }
+        if series.source.tvboxUID != nil {
+            guard let match = SourceEpisode.match(old, i, in: target) else { notice = "这条线路没有当前集"; return }
+            next = match
+        }
         if !automatic {
             attempts.removeAll()
             PlayLinePrefs.set(lines[index].id, for: series)

@@ -98,7 +98,6 @@ final class TVBoxEngine {
     enum SpiderStatus: String { case idle, loading, ready }
 
     private static let freshMs = 3 * 60_000
-    private static let searchTimeoutMs = 12_000
     /// Parsed live lists kept in memory; a big one takes tens of megabytes.
     private static let maxLiveLists = 3
 
@@ -384,7 +383,7 @@ final class TVBoxEngine {
             try await swr(uid, "home", force, usable: { (h: VodHome) in !h.categories.isEmpty || !h.items.isEmpty }, map: { text in
                 VodMapper.home(try VodMapper.root(text, "首页"), uid, ref.site.categories, fix)
             }, emit: show, load: {
-                let o = try VodMapper.root(try await call(ref, "首页") { try $0.homeContent(filter: true) }, "首页")
+                let o = try VodMapper.root(try await call(ref, "首页") { try $0.homeContent(filter: ref.site.filterable) }, "首页")
                 // the recommended rail is a second call for most spiders; its failure or delay never hides the categories
                 let cms = ref.site.kind == .cmsJson || ref.site.kind == .cmsXml
                 if cms || (o.optJSONArray("list") ?? []).isEmpty {
@@ -408,7 +407,7 @@ final class TVBoxEngine {
         stream { [self] emit in
             let ref = try need(uid)
             let fix = fixer(ref)
-            let load = { () async throws -> String in try await self.call(ref, "分类") { try $0.categoryContent(tid: tid, pg: String(page), filter: true, extend: extend) } }
+            let load = { () async throws -> String in try await self.call(ref, "分类") { try $0.categoryContent(tid: tid, pg: String(page), filter: ref.site.filterable, extend: ref.site.filterable ? extend : [:]) } }
             if page > 1 {
                 emit(Snapshot(value: VodMapper.page(try VodMapper.root(try await load(), "分类"), uid, page, fix), fresh: true))
                 return
@@ -446,7 +445,7 @@ final class TVBoxEngine {
 
     private func hit(_ ref: SiteRef, _ uid: String, _ key: String) async throws -> SearchHit {
         do {
-            let text = try await call(ref, "搜索", timeoutMs: min(ref.site.timeoutMs, Self.searchTimeoutMs)) { try $0.searchContent(key: key, quick: true, pg: "1") }
+            let text = try await call(ref, "搜索") { try $0.searchContent(key: key, quick: ref.site.quickSearch, pg: "1") }
             return SearchHit(ref: ref, items: VodMapper.items(try VodMapper.root(text, "搜索"), uid, fixer(ref)), error: nil)
         } catch {
             try Task.checkCancellation()
@@ -574,7 +573,11 @@ final class TVBoxEngine {
         let ref = try need(uid)
         let filter = !ref.site.kind.isCode
         let t = DispatchTime.now().uptimeNanoseconds
-        _ = try await call(ref, "测速") { try $0.homeContent(filter: filter) }
+        let text = try await call(ref, "测速") { try $0.homeContent(filter: filter && ref.site.filterable) }
+        let root = try VodMapper.root(text, "测速")
+        guard root.optJSONArray("class") != nil || root.optJSONArray("list") != nil || root.optJSONObject("filters") != nil else {
+            throw TVBoxError("无有效首页数据")
+        }
         return max(1, Int((DispatchTime.now().uptimeNanoseconds - t) / 1_000_000))
     }
 

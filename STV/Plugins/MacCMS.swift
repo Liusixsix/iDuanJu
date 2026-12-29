@@ -57,25 +57,30 @@ final class CMSStore: ObservableObject {
         publish()
     }
 
-    nonisolated static func normalize(_ api: String, allowHTTP: Bool = false) throws -> String {
-        var s = api.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !allowHTTP, s.hasPrefix("http://") { s = "https://" + s.dropFirst(7) }
-        guard var c = URLComponents(string: s),
-              c.scheme == "https" || (allowHTTP && c.scheme == "http"),
-              let h = c.host, !h.isEmpty, !NetGuard.isIPLiteral(h) else {
-            throw ProviderError.invalid(allowHTTP ? "需要 http(s) 的采集接口地址（不支持 IP / 内网地址）" : "需要 https 的采集接口地址（不支持 IP / 内网地址）")
+    nonisolated static func normalize(_ api: String, allowHTTP: Bool = false, allowLAN: Bool = false) throws -> String {
+        var s = api.trimmed
+        if !allowHTTP, s.hasPrefixIgnoringCase("http://") { s = "https://" + s.dropFirst(7) }
+        guard let t = TVBoxUrl.target(s), t.user == nil, t.password == nil, !TVBoxNet.isLoopback(s),
+              var c = URLComponents(string: s), let host = c.host, !host.isEmpty else {
+            throw ProviderError.invalid("请填写有效的 HTTP(S) 采集接口，不能使用本机地址")
         }
-        c.queryItems = c.queryItems?.filter { !["ac", "t", "pg", "wd", "ids", "h"].contains($0.name) }
+        guard allowLAN || !TVBoxNet.isPrivateAddress(s) else {
+            throw ProviderError.invalid("请在这条采集站的网络设置中允许局域网访问")
+        }
+        c.queryItems = c.queryItems?.filter { !["ac", "t", "pg", "wd", "ids", "h"].contains($0.name.lowercased()) }
         if c.queryItems?.isEmpty == true { c.queryItems = nil }
         c.fragment = nil
-        return c.url?.absoluteString ?? s
+        guard let url = c.url else { throw ProviderError.invalid("采集接口地址无效") }
+        return url.absoluteString
     }
 
     /// Validates by fetching the class list, then saves.
     @discardableResult
-    func add(name: String, api raw: String, adult: Bool, origin: String = "manual") async throws -> CMSSite {
-        let api = try Self.normalize(raw)
-        let cats = try await MacCMSProvider.fetchCategories(api: api)
+    func add(name: String, api raw: String, adult: Bool, origin: String = "manual", options: CMSConnection? = nil) async throws -> CMSSite {
+        let api = try Self.normalize(raw, allowHTTP: options?.allowHTTP ?? false, allowLAN: options?.allowLAN ?? false)
+        let cats = try await MacCMSProvider.fetchCategories(api: api, options: options)
+        try Task.checkCancellation()
+        options?.save(api)
         var site = CMSSite(key: CMSSite.key(for: api), name: name.isEmpty ? (URL(string: api)?.host ?? "采集站") : name, api: api,
                            adult: adult, categories: cats, origin: origin)
         if let i = sites.firstIndex(where: { $0.key == site.key }) { site.enabled = sites[i].enabled; sites[i] = site } else { sites.append(site) }
@@ -85,7 +90,11 @@ final class CMSStore: ObservableObject {
     #if DEBUG
     func debugInsert(_ site: CMSSite) { sites.removeAll { $0.key == site.key }; sites.append(site); save() }
     #endif
-    func remove(_ key: String) { sites.removeAll { $0.key == key }; save() }
+    func remove(_ key: String) {
+        if let site = sites.first(where: { $0.key == key }) { CMSConnection.remove(site.api) }
+        sites.removeAll { $0.key == key }
+        save()
+    }
     func setEnabled(_ key: String, _ on: Bool) { if let i = sites.firstIndex(where: { $0.key == key }) { sites[i].enabled = on; save() } }
     func setAdult(_ key: String, _ on: Bool) { if let i = sites.firstIndex(where: { $0.key == key }) { sites[i].adult = on; save() } }
     func cacheCategories(_ key: String, _ cats: [PluginCategory]) {
@@ -101,43 +110,10 @@ struct MacCMSProvider: SiteProvider {
 
     init(source: DramaSource, site: CMSSite) { self.source = source; self.site = site }
 
-    static let session: URLSession = {
-        let c = URLSessionConfiguration.ephemeral
-        c.httpCookieStorage = nil
-        c.urlCache = nil
-        c.timeoutIntervalForRequest = 15
-        return URLSession(configuration: c)
-    }()
-
     static func url(_ api: String, _ q: [String: String]) -> URL? {
         guard var c = URLComponents(string: api) else { return nil }
         c.queryItems = (c.queryItems ?? []) + q.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
         return c.url
-    }
-
-    static func fetch(_ api: String, _ q: [String: String]) async throws -> [String: Any] {
-        guard let u = url(api, q), let host = u.host,
-              u.scheme == "https" || u.scheme == "http" else { throw ProviderError.invalid("采集接口地址无效") }
-        let blocked = await Task.detached { NetGuard.resolvesToBlocked(host) }.value
-        if blocked { throw ProviderError.invalid("采集接口解析到内网地址") }
-        var data: Data
-        if let fx = PluginFixtures.responder, let r = fx(URLRequest(url: u)) { data = r.body }
-        else {
-            var req = URLRequest(url: u)
-            req.setValue(PluginHostContext.defaultUA, forHTTPHeaderField: "User-Agent")
-            let (d, resp) = try await session.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200..<300).contains(code) else { throw ProviderError.upstream("采集站 HTTP \(code) · \(host)") }
-            if let fu = resp.url?.host, fu != host, NetGuard.resolvesToBlocked(fu) { throw ProviderError.invalid("跳转到内网地址") }
-            data = d
-        }
-        guard data.count < 8 << 20, let o = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? CMSXML.decode(data) else {
-            throw ProviderError.upstream("采集站没有返回有效的 CMS JSON / XML")
-        }
-        if let code = o["code"], PluginOut.s(code) != "1" {
-            throw ProviderError.upstream("采集站：" + PluginOut.s(o["msg"]).nonEmptyOr("请求失败"))
-        }
-        return o
     }
 
     static func parseCategories(_ o: [String: Any]) -> [PluginCategory] {
@@ -149,9 +125,8 @@ struct MacCMSProvider: SiteProvider {
         return PluginOut.unique(all) { $0.id }
     }
 
-    static func fetchCategories(api: String) async throws -> [PluginCategory] {
-        let o = try await fetch(api, ["ac": "list"])
-        guard o["list"] != nil || o["class"] != nil else { throw ProviderError.upstream("不像苹果 CMS 接口（缺少 list/class 字段）") }
+    static func fetchCategories(api: String, options: CMSConnection? = nil) async throws -> [PluginCategory] {
+        let o = try await CMSRequest.fetch(api, ["ac": "list"], options: options)
         return parseCategories(o)
     }
 
@@ -178,26 +153,63 @@ struct MacCMSProvider: SiteProvider {
         return HGPage(items: items, hasMore: !items.isEmpty && (pageCount == 0 ? items.count >= 10 : p < pageCount), nextOffset: p + 1)
     }
 
-    /// `vod_play_from` "a$$$b", `vod_play_url` "第1集$url#第2集$url$$$..." → lines of (name, [(epName, url)]).
+    /// Keep raw URL text intact, including '$' in signed URLs.
     static func lines(from: String, urls: String) -> [(name: String, eps: [(String, String)])] {
-        let names = from.components(separatedBy: "$$$")
-        return urls.components(separatedBy: "$$$").enumerated().compactMap { i, chunk in
-            let eps: [(String, String)] = chunk.split(separator: "#").enumerated().compactMap { j, e in
-                let parts = e.split(separator: "$", maxSplits: 1).map(String.init)
-                let (n, u) = parts.count == 2 ? (parts[0], parts[1]) : ("第\(j + 1)集", parts.first ?? "")
-                return u.isEmpty ? nil : (n.trimmingCharacters(in: .whitespaces), u.trimmingCharacters(in: .whitespaces))
-            }
-            return eps.isEmpty ? nil : ((i < names.count ? names[i] : "线路\(i + 1)"), eps)
+        VodMapper.lines(from, urls).map { line in
+            (line.flag, line.eps.map { ($0.name, $0.play) })
         }
     }
-    static func isDirect(_ u: String) -> Bool {
-        let l = u.lowercased()
-        return (l.hasPrefix("https://") || l.hasPrefix("http://")) && (l.contains(".m3u8") || l.contains(".mp4"))
+
+    private static func acceptable(_ raw: String, lan: Bool) -> Bool {
+        let u = TVBoxUrl.vod(raw).url
+        guard let t = TVBoxUrl.target(u), t.user == nil, t.password == nil, !TVBoxNet.isLoopback(u) else { return false }
+        if !lan && TVBoxNet.isPrivateAddress(u) { return false }
+        return !["html", "htm", "js", "css", "jpg", "png"].contains(t.url.pathExtension.lowercased())
     }
 
-    static func isHTTPURL(_ u: String) -> Bool {
-        let l = u.lowercased()
-        return l.hasPrefix("https://") || l.hasPrefix("http://")
+    static func isDirect(_ raw: String) -> Bool {
+        let u = TVBoxUrl.vod(raw).url
+        return TVBoxEngine.resolveStreamFormat(url: u, spiderFormat: "").mime != nil || TVBoxUrl.isVideo(u)
+    }
+
+    private static func episodes(_ v: [String: Any], series: HGSeries, source: DramaSource) throws -> [HGEpisode] {
+        let api = source.cmsKey.flatMap(CMSStore.site)?.api
+        let lan = api.map { CMSConnection.read($0).allowLAN } ?? false
+        let all = lines(from: PluginOut.s(v["vod_play_from"], max: 2000), urls: v["vod_play_url"] as? String ?? "")
+        var order: [String] = []
+        var labels: [String: String] = [:]
+        var groups: [String: [[String: String]]] = [:]
+        var seen: [String: Set<String>] = [:]
+        // Preserve the primary line's order; a gap must never shift all following episodes.
+        let valid = all.map { line in (name: line.name, eps: line.eps.filter { acceptable($0.1, lan: lan) }) }
+        let ranked = valid.map { line in (line, line.eps.contains { isDirect($0.1) }) }
+        guard let main = ranked.indices.max(by: {
+            if ranked[$0].1 != ranked[$1].1 { return !ranked[$0].1 }
+            return ranked[$0].0.eps.count < ranked[$1].0.eps.count
+        }), !valid[main].eps.isEmpty else { throw ProviderError.unsupported("没有可用的 HTTP(S) 直链，请检查线路和该站的局域网设置") }
+        let timestamp = String(Int(Date().timeIntervalSince1970))
+        for index in [main] + valid.indices.filter({ $0 != main }) {
+            let line = valid[index]
+            var repeats: [String: Int] = [:]
+            for (label, raw) in line.eps {
+                let base = SourceEpisode.key(label)
+                let occurrence = repeats[base, default: 0] + 1
+                repeats[base] = occurrence
+                let key = "\(base)|\(occurrence)"
+                guard seen[key, default: []].insert(raw).inserted else { continue }
+                if labels[key] == nil { labels[key] = label; order.append(key) }
+                groups[key, default: []].append(["n": line.name, "u": raw, "at": timestamp])
+            }
+        }
+        if order.count > valid[main].eps.count, order.allSatisfy({ $0.hasPrefix("#") && $0.hasSuffix("|1") }) {
+            order.sort { (Int($0.dropFirst().dropLast(2)) ?? 0) < (Int($1.dropFirst().dropLast(2)) ?? 0) }
+        }
+        return try order.enumerated().map { i, key in
+            let alts = groups[key] ?? []
+            let data = try JSONSerialization.data(withJSONObject: alts)
+            return HGEpisode(ep: i + 1, vid: "\(series.seriesId)#\(i)", duration: 0, title: labels[key] ?? "",
+                             page: alts.first?["n"], media: String(decoding: data, as: UTF8.self))
+        }
     }
 
     static func parseDetail(_ o: [String: Any], series s: HGSeries, source: DramaSource) throws -> HGSeriesDetail {
@@ -205,17 +217,7 @@ struct MacCMSProvider: SiteProvider {
         let title = PluginOut.s(v["vod_name"], max: 200).nonEmptyOr(s.title)
         let tags = [PluginOut.s(v["type_name"], max: 30)] + PluginOut.s(v["vod_class"], max: 80).split(separator: ",").map(String.init)
         guard !ContentFilter.isBlocked([title] + tags) else { throw ProviderError.unsupported("该内容已被过滤") }
-        let all = lines(from: PluginOut.s(v["vod_play_from"], max: 2000), urls: (v["vod_play_url"] as? String) ?? "")
-        // Prefer lines with an explicit m3u8/mp4 suffix. Extensionless HTTP(S) endpoints are
-        // retained when no explicit line exists and MPV can determine their container.
-        let direct = all.filter { $0.eps.contains { isDirect($0.1) } }
-        let playable = direct.isEmpty ? all.filter { $0.eps.contains { isHTTPURL($0.1) } } : direct
-        guard let main = playable.max(by: { $0.eps.count < $1.eps.count }) else { throw ProviderError.unsupported("该资源没有可直接播放的线路（需要解析器的线路暂不支持）") }
-        let eps = main.eps.enumerated().map { i, e -> HGEpisode in
-            let alts: [[String: String]] = playable.compactMap { l in i < l.eps.count && isHTTPURL(l.eps[i].1) ? ["n": l.name, "u": l.eps[i].1] : nil }
-            let media = (try? JSONSerialization.data(withJSONObject: alts)).map { String(decoding: $0, as: UTF8.self) }
-            return HGEpisode(ep: i + 1, vid: "\(s.seriesId)#\(i)", duration: 0, title: e.0.isEmpty ? "第\(i + 1)集" : e.0, page: main.name, media: media)
-        }
+        let eps = try episodes(v, series: s, source: source)
         var cover = PluginOut.s(v["vod_pic"], max: 2000)
         if cover.hasPrefix("http://") { cover = "https://" + cover.dropFirst(7) }
         let actors = PluginOut.s(v["vod_actor"], max: 300).split(whereSeparator: { ",，/".contains($0) }).prefix(12).map { $0.trimmingCharacters(in: .whitespaces) }
@@ -230,16 +232,32 @@ struct MacCMSProvider: SiteProvider {
                               episodeLabel: eps.count > 1 ? "共\(eps.count)集" : "长视频")
     }
 
-    static func streams(for ep: HGEpisode) -> [HGStream] {
-        let alts = ep.media.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [[String: String]] } ?? []
-        return alts.enumerated().compactMap { i, a in
-            guard let u = a["u"] else { return nil }
-            guard let url = URL(string: u),
-                  url.scheme == "https" || url.scheme == "http",
-                  let h = url.host, !NetGuard.isIPLiteral(h) else { return nil }
-            return HGStream(streamId: "cms\(i)", quality: (a["n"] ?? "线路\(i + 1)") + (u.contains(".m3u8") ? " · HLS" : " · MP4"), url: u, key: "",
-                            kind: u.contains(".m3u8") ? .hls : .mp4Clear, headers: ["User-Agent": PluginHostContext.defaultUA])
+    static func streams(for ep: HGEpisode, options: CMSConnection = .init(), includeBackups: Bool = false) -> [HGStream] {
+        let entries = ep.media.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [[String: String]] } ?? []
+        var direct: [HGStream] = [], uncertain: [HGStream] = []
+        for (i, a) in entries.enumerated() {
+            guard let raw = a["u"], acceptable(raw, lan: options.allowLAN) else { continue }
+            let input = TVBoxUrl.vod(raw)
+            let (hls, mime) = TVBoxEngine.resolveStreamFormat(url: input.url, spiderFormat: "")
+            let label = hls ? "HLS" : mime == "video/mp4" ? "MP4" : "自动"
+            var headers = options.headers
+            for (name, value) in input.headers where ["user-agent", "referer"].contains(name.lowercased()) {
+                if value.rangeOfCharacter(from: .controlCharacters) == nil {
+                    headers[name.lowercased() == "referer" ? "Referer" : "User-Agent"] = value
+                }
+            }
+            let stream = HGStream(streamId: "cms\(i)", quality: (a["n"] ?? "线路\(i + 1)") + " · " + label,
+                                  url: input.url, key: "", kind: hls ? .hls : .mp4Clear,
+                                  headers: headers, format: mime, lan: options.allowLAN)
+            if isDirect(raw) { direct.append(stream) } else { uncertain.append(stream) }
         }
+        return includeBackups || direct.isEmpty ? direct + uncertain : direct
+    }
+
+    static func stale(_ ep: HGEpisode, now: Date = Date()) -> Bool {
+        guard let media = ep.media, let items = try? JSONSerialization.jsonObject(with: Data(media.utf8)) as? [[String: String]],
+              let date = items.first?["at"].flatMap(Double.init) else { return true }
+        return now.timeIntervalSince1970 - date > 300
     }
 
     var categories: [SiteCategory] {
@@ -250,7 +268,7 @@ struct MacCMSProvider: SiteProvider {
     func list(_ c: SiteCategory, page p: Int) async throws -> HGPage {
         var q = ["ac": "detail", "pg": String(p)]
         if !c.id.isEmpty { q["t"] = c.id }
-        let o = try await Self.fetch(site.api, q)
+        let o = try await CMSRequest.fetch(site.api, q)
         // Only the unfiltered latest page carries the site-wide class list. A category
         // response can contain a partial class array and must not replace the home modules.
         if c.id.isEmpty, p == 1, case let cats = Self.parseCategories(o), !cats.isEmpty {
@@ -261,19 +279,31 @@ struct MacCMSProvider: SiteProvider {
     }
 
     func search(_ q: String, page p: Int) async throws -> HGPage {
-        Self.page(try await Self.fetch(site.api, ["ac": "detail", "wd": q, "pg": String(p)]), source: source, page: p)
+        try await RestoredSourceSearch.gate.run {
+            Self.page(try await CMSRequest.fetch(site.api, ["ac": "detail", "wd": q, "pg": String(p)]), source: source, page: p)
+        }
     }
 
     func detail(_ s: HGSeries) async throws -> HGSeriesDetail {
-        try Self.parseDetail(try await Self.fetch(site.api, ["ac": "detail", "ids": s.seriesId]), series: s, source: source)
+        try Self.parseDetail(try await CMSRequest.fetch(site.api, ["ac": "detail", "ids": s.seriesId]), series: s, source: source)
     }
 
     func resolve(_ s: HGSeries, _ ep: HGEpisode) async throws -> HGResolvedVideo {
-        var st = Self.streams(for: ep)
-        if st.isEmpty {
-            // Episode objects restored from history may lack `media`; refetch detail.
-            let d = try await detail(s)
-            if let e = d.episodes.first(where: { $0.vid == ep.vid }) ?? d.episodes.first(where: { $0.ep == ep.ep }) { st = Self.streams(for: e) }
+        let options = CMSConnection.read(site.api)
+        var st = Self.streams(for: ep, options: options, includeBackups: true)
+        if st.isEmpty || Self.stale(ep) {
+            do {
+                let latest = try await detail(s).episodes
+                let label = SourceEpisode.key(ep.title)
+                let candidates = latest.filter { label.isEmpty ? $0.vid == ep.vid : SourceEpisode.key($0.title) == label }
+                // Never substitute the first of several identically named specials.
+                if let match = candidates.count == 1 ? candidates.first : candidates.first(where: { $0.vid == ep.vid }) {
+                    st = Self.streams(for: match, options: options, includeBackups: true)
+                }
+            } catch {
+                try Task.checkCancellation()
+                if st.isEmpty { throw error }
+            }
         }
         guard let first = st.first else { throw ProviderError.unsupported("没有可播放的线路") }
         return HGResolvedVideo(vid: ep.vid, url: first.url, key: nil, duration: nil, expiresAt: nil, err: nil, streams: st)

@@ -570,6 +570,9 @@ extension PlaybackCoordinator {
     func nextLine(_ i: Int) -> Int? {
         guard lines.count > 1 else { return nil }
         let tried = attempts[i]?.lines ?? []
+        if series.source.tvboxUID != nil {
+            return lines.indices.first { $0 != lineIndex && !tried.contains($0) && SourceEpisode.match(episodes, i, in: lines[$0].episodes) != nil }
+        }
         return lines.indices.first { $0 != lineIndex && !tried.contains($0) && lines[$0].episodes.indices.contains(i) }
     }
 
@@ -1031,7 +1034,7 @@ extension PlaybackCoordinator {
                 }
                 guard let u = URL(string: s.url) else { throw ProviderError.invalid(s.url) }
                 return .remote(u, s.headers)
-            case _ where series.source.isTVBox:
+            case _ where series.source.isTVBox || series.source.cmsKey != nil:
                 // Any container, any host, often token-bound to one connection: only 点播 HLS goes through the proxy
                 // (ad filter, pre-buffer); everything else is opened directly by whichever core handles it.
                 try await LanPolicy.check(s.url, lan: s.lan)
@@ -1106,7 +1109,7 @@ extension PlaybackCoordinator {
         let direct = prefersDirectSource
         let keyData = s.key.isEmpty ? nil : Bytes.fromHex(s.key).map { Data($0) }
         switch s.kind {
-        case _ where series.source.isTVBox: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, lan: s.lan, direct: direct)
+        case _ where series.source.isTVBox || series.source.cmsKey != nil: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, lan: s.lan, direct: direct)
         case .hls: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, inlineManifest: s.hlsManifest, direct: direct)
         case .hlsAES: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, hlsKey: keyData, inlineManifest: s.hlsManifest, direct: direct)
         case .mp4Clear: proxied = LocalHLSProxy.shared.mp4URL(s.url, headers: s.headers, budget: budget, direct: direct)

@@ -299,7 +299,7 @@ final class PySpider: Spider {
     /// `py_xxx` sites carry the script address in `ext`; otherwise `api` is the script and `ext` its parameter.
     static func script(_ api: String, _ ext: String) throws -> (url: String, ext: String) {
         guard api.hasPrefix("py_"), !api.contains("/") else { return (api, ext) }
-        guard ext.contains(".py") else { throw ProviderError.invalid("\(api) 没有给出脚本地址（ext）") }
+        guard SiteKind.of(type: 3, api: ext) == .py else { throw ProviderError.invalid("\(api) 没有给出脚本地址（ext）") }
         return (ext, "")
     }
 }

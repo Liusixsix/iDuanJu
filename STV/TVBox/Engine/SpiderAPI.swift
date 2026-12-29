@@ -24,7 +24,6 @@ enum SiteKind: String, Codable, Sendable {
 
     static func of(type: Int, api: String) -> SiteKind {
         let path = api.substringBefore("?").substringBefore("#").lowercased()
-        let query = api.substringAfter("?", "").lowercased()
         switch type {
         case 0: return .cmsXml
         case 1: return .cmsJson
@@ -32,8 +31,12 @@ enum SiteKind: String, Codable, Sendable {
         case 3:
             if api.hasPrefix("csp_") { return .jar }
             if path.hasSuffix(".py") || api.hasPrefix("py_") { return .py }
-            if path.hasSuffix(".js") || query.hasSuffix(".js") { return .js }
-            if query.hasSuffix(".py") { return .py }
+            if path.hasSuffix(".js") { return .js }
+            // Look at decoded query values independently. A version/signature may follow the file.
+            let values = URLComponents(string: api)?.queryItems?.map { ($0.value ?? $0.name).lowercased() } ?? []
+            let js = values.contains { $0.hasSuffix(".js") }
+            let py = values.contains { $0.hasSuffix(".py") }
+            if js != py { return js ? .js : .py }
             return .unsupported
         default: return .unsupported
         }

@@ -759,6 +759,12 @@ struct SearchView: View {
                 if pa != pb { return pa }
                 return false
             }
+            if let batches = RestoredSourceSearch.Batches(ordered, limit: 8) {
+                pager.reset { _, _ in
+                    await batches.next { await searchConcurrent(sources: $0, keyword: q, page: $1) }
+                }
+                return
+            }
             let targets = Array(ordered.prefix(8))
             pager.reset { _, seen in
                 let p = seen.isEmpty ? 1 : pageBox.next

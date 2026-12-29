@@ -19,7 +19,7 @@ struct VodBar: View {
                 }
             }
             .padding(.horizontal, 16)
-            if search.active { VodSearchBar(search: search) }
+            if search.active { VodSearchBar(search: search, searchable: searchable) }
             else if !pane.folders.isEmpty { path }
             else if !blocked && pane.tabs.count > 1 { categories }
         }
@@ -89,6 +89,8 @@ struct VodBar: View {
 /// Progress of an aggregated search and its sites as chips.
 private struct VodSearchBar: View {
     @ObservedObject var search: VodSearch
+    let searchable: [String]
+    @State private var showingFailures = false
 
     var body: some View {
         if search.all {
@@ -103,6 +105,30 @@ private struct VodSearchBar: View {
                         .dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).monospacedDigit()
                         .accessibilityIdentifier("tvbox.search.progress")
                     Spacer(minLength: 0)
+                    if search.failed > 0 {
+                        Button("详情") { showingFailures = true }
+                            .font(.system(size: 13, weight: .medium))
+                            .accessibilityIdentifier("tvbox.failures")
+                            .sheet(isPresented: $showingFailures) {
+                                DSSheet("搜索失败", onClose: { showingFailures = false }) {
+                                    List(search.failures) { failure in
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(failure.site).font(.headline)
+                                            Text(failure.reason).font(.subheadline).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                } footer: {
+                                    DSSheetFooter {
+                                        Button {
+                                            showingFailures = false
+                                            search.retryFailed(allowed: searchable)
+                                        } label: { PillButtonLabel(title: "仅重试失败站点", expand: true) }
+                                        .disabled(search.loading || search.failed == 0)
+                                    }
+                                }
+                                .dsSheetChrome([.medium, .large])
+                            }
+                    }
                     if search.loading {
                         Button { search.stop() } label: { MiniButtonLabel(title: "停止") }.buttonStyle(PressScale()).accessibilityIdentifier("tvbox.search.stop")
                     }

@@ -227,6 +227,9 @@ final class SitePane: ObservableObject {
 final class VodSearch: ObservableObject {
     struct Hits: Hashable { let uid: String; let name: String; var count: Int }
 
+    private let engine: TVBoxEngine
+    init(engine: TVBoxEngine = TVBoxStore.engine) { self.engine = engine }
+
     @Published private(set) var submitted = ""
     @Published private(set) var all = false
     /// Cells of the chosen site, or of every site.
@@ -237,7 +240,23 @@ final class VodSearch: ObservableObject {
     @Published private(set) var only = ""
     @Published private(set) var done = 0
     @Published private(set) var total = 0
-    @Published private(set) var failed = 0
+    struct Failure: Identifiable {
+        let id: String
+        let site: String
+        let reason: String
+    }
+    @Published private(set) var failures: [Failure] = []
+    var failed: Int { failures.count }
+
+    func retryFailed(allowed: [String]) {
+        guard all, !loading, !failures.isEmpty else { return }
+        let enabled = Set(allowed)
+        remaining = failures.map(\.id).filter { enabled.contains($0) }
+        total -= failures.count - remaining.count
+        done -= failures.count
+        failures = []
+        stream()
+    }
     @Published private(set) var loading = false
     @Published private(set) var error: String?
     /// Bumped whenever the search is put away, so the field empties itself.
@@ -329,7 +348,7 @@ final class VodSearch: ObservableObject {
         flusher = nil
         cells = []; seen = []; waiting = []; remaining = []
         shown = []; sites = []; names = [:]; only = ""
-        done = 0; total = 0; failed = 0
+        done = 0; total = 0; failures = []
         page = 0; hasMore = false; paused = false
         error = nil; loading = false
     }
@@ -339,7 +358,7 @@ final class VodSearch: ObservableObject {
         halt()
         let mine = turn
         loading = true
-        let hits = TVBoxStore.engine.searchAll(remaining, submitted)
+        let hits = engine.searchAll(remaining, submitted)
         job = Task { [weak self] in
             for await h in hits { self?.receive(h, mine) }
             if !Task.isCancelled { self?.finish(mine) }
@@ -373,7 +392,9 @@ final class VodSearch: ObservableObject {
         let answered = Set(batch.map(\.ref.uid))
         remaining.removeAll { answered.contains($0) }
         done += batch.count
-        failed += batch.reduce(0) { $0 + ($1.error == nil ? 0 : 1) }
+        failures += batch.compactMap { hit in
+            hit.error.map { Failure(id: hit.ref.uid, site: hit.ref.site.name, reason: $0) }
+        }
         var found = sites, titles = names
         for h in batch {
             let fresh = VodCell.unique(Self.ranked(h.items, submitted), &seen)
@@ -406,10 +427,10 @@ final class VodSearch: ObservableObject {
         let mine = turn
         loading = true
         error = nil
-        let target = page + 1, uid = site, q = submitted
+        let target = page + 1, uid = site, q = submitted, engine = self.engine
         job = Task { [weak self] in
             do {
-                let r = try await TVBoxStore.engine.search(uid, q, page: target)
+                let r = try await engine.search(uid, q, page: target)
                 if !Task.isCancelled { self?.append(r, target, mine) }
             } catch { if !Task.isCancelled { self?.fail(error, mine) } }
         }

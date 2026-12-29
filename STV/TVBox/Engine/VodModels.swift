@@ -162,8 +162,9 @@ enum VodMapper {
             let raw = chunk.pieces("#").map(\.trimmed).filter { !$0.isEmpty }
             var eps: [Episode] = []
             for (j, e) in raw.enumerated() {
-                let p = e.pieces("$")
-                let name = p.count > 1 ? p[0].trimmed : "", play = p.count > 1 ? p[1].trimmed : e
+                let split = TVBoxUrl.isHttp(e) ? nil : e.firstIndex(of: "$")
+                let name = split.map { String(e[..<$0]).trimmed } ?? ""
+                let play = split.map { String(e[e.index(after: $0)...]).trimmed } ?? e
                 if play.isEmpty { continue }
                 eps.append(Episode(name: name.nonEmptyOr(raw.count == 1 ? "正片" : "第\(j + 1)集"), play: play))
             }

@@ -34,7 +34,9 @@ struct TVBoxProvider: SiteProvider {
 
     func search(_ q: String, page: Int) async throws -> HGPage {
         try await gate()
-        return Self.page(try await TVBoxStore.engine.search(uid, q, page: page))
+        return try await RestoredSourceSearch.gate.run {
+            Self.page(try await TVBoxStore.engine.search(uid, q, page: page))
+        }
     }
 
     private static func page(_ p: VodPage) -> HGPage { HGPage(items: series(p.items), hasMore: p.hasMore, nextOffset: p.page + 1) }
