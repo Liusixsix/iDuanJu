@@ -48,6 +48,9 @@ struct TVBoxProvider: SiteProvider {
     func detail(_ s: HGSeries) async throws -> HGSeriesDetail {
         try await gate()
         var d = try await TVBoxStore.engine.detail(uid, s.seriesId)
+        if let ref = TVBoxStore.engine.site(uid), ref.site.kind == .jar {
+            JarQuarkSession.track(s.id, in: ref.repo.id)
+        }
         if d.cover.isEmpty { d.cover = s.cover }
         return d
     }

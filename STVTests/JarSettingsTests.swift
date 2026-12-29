@@ -1,8 +1,174 @@
 import XCTest
+import CoreImage.CIFilterBuiltins
+import ImageIO
 @testable import STV
 
 final class JarSettingsTests: XCTestCase {
     private let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+    private func qrPage(_ payload: String, notices: [String] = []) throws -> String {
+        let generator = CIFilter.qrCodeGenerator()
+        generator.message = Data(payload.utf8)
+        let code = try XCTUnwrap(generator.outputImage).transformed(by: .init(scaleX: 6, y: 6))
+        let background = CIImage(color: .white).cropped(to: code.extent.insetBy(dx: -32, dy: -32))
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        let image = try XCTUnwrap(context.createCGImage(code.composited(over: background), from: background.extent))
+        let png = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(png, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let node = ["type": "image", "image": (png as Data).base64EncodedString()]
+        let window: [String: Any] = ["id": 2, "title": "请扫码", "root": node]
+        return RT.json(["ui": ["windows": [window]], "notices": notices])
+    }
+
+    func testLoginSignalsOnlyComeFromExplicitNotifications() {
+        XCTAssertEqual(JarSettingsLogin.signal("夸克网盘登录成功！"), .success)
+        XCTAssertEqual(JarSettingsLogin.signal("登陆成功"), .success)
+        XCTAssertEqual(JarSettingsLogin.signal("登录失败，请重试"), .failed)
+        XCTAssertEqual(JarSettingsLogin.signal("二维码已失效"), .expired)
+        XCTAssertEqual(JarSettingsLogin.signal("扫码成功，请确认"), .confirming)
+        for text in ["已登录＋启用中", "扫码后登录成功", "登录成功后请关闭此页", "UC登录成功", "已完成"] {
+            XCTAssertNil(JarSettingsLogin.signal(text))
+        }
+        let header = JarSettingsPage(#"{"ui":{"windows":[{"id":2,"title":"登陆成功"}]}}"#)
+        XCTAssertNil(header.signal)
+    }
+
+    @MainActor func testConfirmationSurvivesRepeatedScanNoticesAndEmptyFrames() async throws {
+        let qr = try qrPage("https://su.quark.cn/4_eMHBJ?token=fixture&client_id=532")
+        let empty = #"{"ui":{"windows":[]}}"#
+        let confirmed = #"{"notices":["扫描","扫描","扫描","扫描","登陆成功","扫描"],"ui":{"windows":[]}}"#
+        var frames = [qr, #"{"notices":["扫码成功"],"ui":{"windows":[]}}"#, empty, confirmed, qr, empty, confirmed]
+        var callbacks = 0
+        var events: [String] = []
+        let panel = JarSettingsPanel("测试", loginMenu: true, onQuarkSignedIn: { callbacks += 1 }) { event in
+            events.append(event["kind"] as? String ?? "")
+            return frames.isEmpty ? empty : frames.removeFirst()
+        }
+        await panel.load { qr }
+        XCTAssertEqual(panel.login, .scan)
+        XCTAssertTrue(panel.page.hasImage)
+        XCTAssertNotNil(panel.verified)
+        await panel.update(.poll)
+        await panel.update(.poll)
+        XCTAssertEqual(panel.login, .confirming)
+        XCTAssertFalse(panel.page.hasImage)
+        XCTAssertEqual(callbacks, 0)
+        await panel.followChanges(panel.revision) { _ in }
+        XCTAssertEqual(panel.login, .success)
+        for _ in 0..<3 { await panel.update(.poll) }
+        XCTAssertEqual(panel.login, .success)
+        XCTAssertEqual(callbacks, 1)
+        XCTAssertFalse(panel.page.hasImage)
+        XCTAssertNil(panel.verified)
+        XCTAssertTrue(events.allSatisfy { $0 == "poll" })
+        await panel.close()
+    }
+
+    @MainActor func testOtherProviderAndRetiredCodeCannotConfirmQuark() async throws {
+        let other = try qrPage("https://su.uc.cn/1_n0ZCv?token=fixture&client_id=381", notices: ["登陆成功"])
+        let quark = try qrPage("https://su.quark.cn/4_eMHBJ?token=fixture&client_id=532")
+        let expired = #"{"notices":["二维码已过期"],"ui":{"windows":[]}}"#
+        var frames = [quark, expired, quark]
+        let panel = JarSettingsPanel("测试", loginMenu: true, onQuarkSignedIn: { XCTFail("错误确认账号") }) { _ in
+            frames.isEmpty ? "{}" : frames.removeFirst()
+        }
+        await panel.load { other }
+        XCTAssertNil(panel.login)
+        XCTAssertTrue(panel.page.hasImage)
+        XCTAssertNil(panel.verified)
+        await panel.update(.poll)
+        XCTAssertEqual(panel.login, .scan)
+        await panel.update(.poll)
+        await panel.update(.poll)
+        XCTAssertEqual(panel.login, .expired)
+        XCTAssertFalse(panel.page.hasImage)
+        XCTAssertNil(panel.verified)
+        await panel.close()
+    }
+
+    @MainActor func testTimeoutKeepsManualRefreshWithoutReplayingSelection() async {
+        let menu = #"{"ui":{"windows":[{"id":8,"items":[{"text":"夸克"}]}]}}"#
+        var reply = #"{"ui":{"windows":[]}}"#
+        var taps = 0
+        let panel = JarSettingsPanel("测试", loginMenu: true) { event in
+            if event["kind"] as? String == "item" { taps += 1 }
+            return reply
+        }
+        await panel.load { menu }
+        await panel.update(.item(8, 0))
+        XCTAssertEqual(panel.login, .waiting)
+        await panel.followChanges(panel.revision) { _ in }
+        XCTAssertEqual(panel.login, .timeout)
+        reply = #"{"notices":["登录成功"],"ui":{"windows":[]}}"#
+        await panel.update(.poll)
+        XCTAssertEqual(panel.login, .success)
+        XCTAssertEqual(taps, 1)
+        await panel.close()
+    }
+
+    @MainActor func testAutomaticPollDoesNotDisableOrReplayPendingButtonTap() async {
+        let menu = #"{"ui":{"windows":[{"id":8,"items":[{"text":"夸克"}]}]}}"#
+        var events: [String] = []
+        var release: CheckedContinuation<Void, Never>?
+        let panel = JarSettingsPanel("测试", loginMenu: true) { event in
+            let kind = event["kind"] as? String ?? ""
+            events.append(kind)
+            if kind == "poll" && events.count == 1 {
+                await withCheckedContinuation { release = $0 }
+            }
+            return kind == "item" ? #"{"notices":["登录失败"],"ui":{"windows":[]}}"# : menu
+        }
+        await panel.load { menu }
+        let watch = Task { await panel.followChanges(panel.revision) { _ in } }
+        let limit = ContinuousClock.now + .seconds(2)
+        while release == nil && ContinuousClock.now < limit { await Task.yield() }
+        guard let release else {
+            watch.cancel()
+            await panel.close()
+            return XCTFail("轮询未启动")
+        }
+        XCTAssertFalse(panel.busy)
+        let tap = Task { await panel.update(.item(8, 0)) }
+        await Task.yield()
+        release.resume()
+        await tap.value
+        await watch.value
+        XCTAssertEqual(events.filter { $0 == "item" }.count, 1)
+        XCTAssertEqual(panel.login, .failed)
+        await panel.update(.poll)
+        XCTAssertEqual(panel.login, .failed)
+        await panel.close()
+    }
+
+    @MainActor func testEmptyFramesCanRecoverOrRotateBeforeScanConfirmation() async throws {
+        let first = try qrPage("https://su.quark.cn/4_eMHBJ?token=one&client_id=532")
+        let fresh = try qrPage("https://su.quark.cn/4_eMHBJ?token=two&client_id=532")
+        let empty = #"{"ui":{"windows":[]}}"#
+        let heading = #"{"ui":{"windows":[{"id":3,"title":"已登录＋启用中"}]}}"#
+        var frames = [empty, empty, first, heading, fresh, first]
+        let panel = JarSettingsPanel("测试", loginMenu: true, onQuarkSignedIn: { XCTFail("未收到明确确认") }) { _ in
+            frames.isEmpty ? "{}" : frames.removeFirst()
+        }
+        await panel.load { first }
+        let original = panel.verified
+        await panel.update(.poll)
+        await panel.update(.poll)
+        XCTAssertFalse(panel.page.hasImage)
+        XCTAssertEqual(panel.login, .confirming)
+        await panel.update(.poll)
+        XCTAssertTrue(panel.page.hasImage)
+        XCTAssertEqual(panel.verified, original)
+        await panel.update(.poll)
+        XCTAssertEqual(panel.login, .confirming)
+        await panel.update(.poll)
+        XCTAssertEqual(panel.login, .scan)
+        XCTAssertTrue(panel.verified != nil && panel.verified != original)
+        await panel.update(.poll)
+        XCTAssertFalse(panel.page.hasImage)
+        await panel.close()
+    }
 
     func testScrollableLoginMenuRoutesParentAndNestedButtonClicks() {
         let page = JarSettingsPage("""
@@ -110,6 +276,7 @@ final class JarSettingsTests: XCTestCase {
         XCTAssertFalse(panel.showQuarkHint)
         await panel.followChanges(panel.revision) { _ in }
         XCTAssertTrue(panel.showQuarkHint)
+        XCTAssertNil(panel.login)
         XCTAssertEqual(panel.page.rows.last?.action, .click(1, 8))
         await panel.close()
     }

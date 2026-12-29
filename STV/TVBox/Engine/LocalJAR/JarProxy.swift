@@ -121,6 +121,11 @@ enum JarProxy {
 
     /// The Java reply has no remote base URL. A relative URL would otherwise resolve
     /// on the app's loopback server. Only explicit /proxy routes and public URLs work.
+    static func publicMedia(_ url: String) -> Bool {
+        var checked = Set<String>()
+        return publicTarget(url, checked: &checked)
+    }
+
     private static func publicTarget(_ raw: String, checked: inout Set<String>) -> Bool {
         guard !hasControls(raw), !raw.contains("\\"), raw == raw.trimmed,
               let target = TVBoxUrl.target(raw), target.user == nil, target.password == nil else { return false }

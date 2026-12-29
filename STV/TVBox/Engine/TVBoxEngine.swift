@@ -327,7 +327,9 @@ final class TVBoxEngine {
         guard ref.site.kind == .jar, let host = platform.jar as? LocalJarHost else {
             return try await invoke(ref.site.timeoutMs)
         }
+        let queued = ProcessInfo.processInfo.systemUptime
         return try await host.operations.run(interactive: jar == .request && interactive) {
+            if interactive, jar == .request { JarTiming.record(.requestSlot, since: queued) }
             try Task.checkCancellation()
             return try await invoke(jar.watchdogMs(ref.site))
         }
@@ -481,28 +483,33 @@ final class TVBoxEngine {
 
     func detail(_ uid: String, _ id: String) async throws -> HGSeriesDetail {
         let ref = try need(uid)
-        func fetch() async throws -> String {
-            try await self.call(ref, "详情") { try $0.detailContent(ids: [id]) }
+        func fetch(_ sourceID: String) async throws -> HGSeriesDetail {
+            let text = try await self.call(ref, "详情") { try $0.detailContent(ids: [id]) }
+            return try VodMapper.detail(try VodMapper.root(text, "详情"), sourceID, id, ref.site, self.fixer(ref))
         }
-        let text: String
-        if ref.site.kind == .jar, platform.jar is LocalJarHost {
-            try Task.checkCancellation()
-            let access = LocalJarAuthorization.Verifier(ref.repo, source: ref.repo.config.jarOf(ref.site))
-            try access.check()
-            let group = try locked { () throws -> JarDetailRequests in
-                guard sites[ref.uid]?.repo.sameAs(ref.repo) == true else { throw CancellationError() }
-                if let existing = jarDetails[ref.repo.id] { return existing }
-                let new = JarDetailRequests()
-                jarDetails[ref.repo.id] = new
-                return new
-            }
-            text = try await group.load(site: ref.uid, video: id, fetch: fetch)
-            guard locked({ jarDetails[ref.repo.id] === group }) else { throw CancellationError() }
-            try access.check()
-        } else {
-            text = try await fetch()
+        guard ref.site.kind == .jar, platform.jar is LocalJarHost else { return try await fetch(uid) }
+        try Task.checkCancellation()
+        let access = LocalJarAuthorization.Verifier(ref.repo, source: ref.repo.config.jarOf(ref.site))
+        try access.check()
+        let repoID = ref.repo.id
+        let group = try locked { () throws -> JarDetailRequests in
+            guard sites[ref.uid]?.repo.sameAs(ref.repo) == true else { throw CancellationError() }
+            if let existing = jarDetails[repoID] { return existing }
+            let new = JarDetailRequests(revision: { JarQuarkSession.revision(for: repoID) })
+            jarDetails[repoID] = new
+            return new
         }
-        return try VodMapper.detail(try VodMapper.root(text, "详情"), uid, id, ref.site, fixer(ref))
+        var detail = try await group.load(site: ref.uid, video: id) {
+            let mapped = try await fetch(ref.uid)
+            try access.check()
+            return mapped
+        }
+        guard locked({ jarDetails[repoID] === group }) else { throw CancellationError() }
+        try access.check()
+        if ContentFilter.isBlocked([detail.title] + detail.tags) { throw TVBoxError("该内容已被过滤") }
+        // Keep the caller's migrated source alias. Line ids and episode indices stay untouched.
+        detail.source = .tvbox(uid)
+        return detail
     }
 
     func action(_ uid: String, _ action: String) async throws -> String {
@@ -550,6 +557,9 @@ final class TVBoxEngine {
         if text.trimmed.isEmpty { throw ProviderError.upstream("站点没有返回播放信息") }
         let r = try PlayerResult.parse(text)
         let localJar = ref.site.kind == .jar && platform.jar is LocalJarHost
+        let streamStart = ProcessInfo.processInfo.systemUptime
+        var built = false
+        defer { if localJar { JarTiming.record(.stream, since: streamStart, success: built) } }
         var manual: ParseChain.Manual?
         if !localJar, r.parse == 1, ref.site.kind.isCode, (try? await call(ref, "校验", { try $0.manualVideoCheck() })) ?? false {
             manual = { [weak self] u in (try? await self?.call(ref, "校验") { try $0.isVideoFormat(u) }) ?? false }
@@ -571,6 +581,7 @@ final class TVBoxEngine {
             } catch { refused = error }
         }
         guard let first = streams.first else { throw refused ?? ProviderError.upstream(r.message.nonEmptyOr("没有可播放的地址")) }
+        built = true
         return HGResolvedVideo(vid: vid, url: first.url, key: nil, duration: nil, expiresAt: nil, err: nil, streams: streams, danmaku: r.danmaku.nilIfEmpty.map(fix))
     }
 

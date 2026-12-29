@@ -11,6 +11,9 @@ final class JarLoginPresenter {
     private var skip: (() -> Void)?
     private var pending: Task<Void, Never>?
     private var dismissal = JarQuark.Dismissal()
+    private var notice: UIWindow?
+    private var noticeTask: Task<Void, Never>?
+    private var confirming: String?
 
     func update(_ event: JarLoginWatch.Event, request id: String, site: String,
                 episode: JarQuark.Episode? = nil, cancel: @escaping () -> Void) {
@@ -20,6 +23,7 @@ final class JarLoginPresenter {
             if let request, request != id { cancel(); return }
             if prompt.drive == .quark && dismissal.applies(episode) { cancel(); return }
             guard prompt.expires > Date() else { dismiss(id); cancel(); return }
+            clearNotice()
             self.request = id
             pending?.cancel()
             pending = nil
@@ -52,7 +56,63 @@ final class JarLoginPresenter {
             overlay.windowLevel = .normal + 1
             overlay.isHidden = false
             window = overlay
-        case .ended, .signedIn: dismiss(id)
+        case .quarkConfirmed, .quarkReady:
+            guard request == id || confirming == id else { return }
+            dismiss(id)
+            confirming = event == .quarkConfirmed ? id : nil
+            let text = event == .quarkConfirmed ? "夸克已扫码，正在确认账号…" : "站点已收到夸克登录信息"
+            showNotice(text)
+        case .ended:
+            if confirming == id {
+                confirming = nil
+                showNotice("夸克已扫码，暂未收到站点的登录结果")
+            }
+            dismiss(id)
+        case .signedIn: dismiss(id)
+        }
+    }
+
+    private func clearNotice() {
+        noticeTask?.cancel()
+        noticeTask = nil
+        notice?.isHidden = true
+        notice = nil
+        confirming = nil
+    }
+
+    // Leave the player interactive, including during a return from Quark.
+    private func showNotice(_ text: String) {
+        noticeTask?.cancel()
+        notice?.isHidden = true
+        notice = nil
+        noticeTask = Task { [weak self] in
+            for _ in 0..<60 {
+                guard !Task.isCancelled else { return }
+                if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                    .first(where: { $0.activationState == .foregroundActive && $0.windows.contains(where: \.isKeyWindow) }) {
+                    let content = VStack {
+                        Text(text).font(.callout.weight(.medium)).multilineTextAlignment(.center)
+                            .padding(.horizontal, 18).padding(.vertical, 12)
+                            .background(.regularMaterial, in: Capsule()).padding()
+                        Spacer()
+                    }
+                    let host = UIHostingController(rootView: content)
+                    host.view.backgroundColor = .clear
+                    let banner = UIWindow(windowScene: scene)
+                    banner.isUserInteractionEnabled = false
+                    banner.accessibilityIdentifier = "tvbox.jar.login.progress"
+                    banner.rootViewController = host
+                    banner.backgroundColor = .clear
+                    banner.windowLevel = .normal + 1
+                    banner.isHidden = false
+                    self?.notice = banner
+                    do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+                    banner.isHidden = true
+                    if self?.notice === banner { self?.notice = nil }
+                    return
+                }
+                do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
+            }
         }
     }
 

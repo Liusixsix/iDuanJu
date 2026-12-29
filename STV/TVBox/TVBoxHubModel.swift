@@ -522,8 +522,10 @@ final class TVBoxHubModel: ObservableObject {
         acting = true
         Task {
             defer { acting = false }
-            if let site = engine.site(item.uid)?.site, site.kind == .jar {
-                let panel = JarSettingsPanel(site.name, loginMenu: item.action == "LoginShow") { [engine] event in
+            if let ref = engine.site(item.uid), ref.site.kind == .jar {
+                let panel = JarSettingsPanel(ref.site.name, loginMenu: item.action == "LoginShow", onQuarkSignedIn: {
+                    JarQuarkSession.invalidate(ref.repo.id)
+                }) { [engine] event in
                     try await engine.jarWindow(item.uid, event: event)
                 }
                 await panel.load { try await engine.action(item.uid, item.action) }

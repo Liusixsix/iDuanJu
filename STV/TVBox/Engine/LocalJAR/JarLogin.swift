@@ -9,26 +9,53 @@ struct JarLoginPrompt: Equatable {
         var host: String { self == .uc ? "su.uc.cn" : "su.quark.cn" }
     }
 
+    /// Never keep the value of an account field in the native UI or Swift caches.
+    private struct Present: Decodable {
+        let nonempty: Bool
+        init(from decoder: Decoder) throws {
+            nonempty = !(try decoder.singleValueContainer().decode(String.self)).isEmpty
+        }
+    }
+
     private struct Record: Decodable {
         let drive: String
         let time: Int64
         let signedIn: Bool?
         let seconds: Int?
         let content: String?
+        let quarkCookie: Present?
+        let quarkServiceTicket: Present?
     }
 
     let drive: Drive
     let url: URL
     let expires: Date
 
-    enum Update: Equatable { case present(JarLoginPrompt), complete(Drive), unsupported }
+    enum Update: Equatable {
+        case present(JarLoginPrompt), confirmed, complete(Drive), unsupported
+
+        var receipt: Drive? {
+            switch self {
+            case .complete(let drive): return drive
+            case .confirmed: return .quark
+            default: return nil
+            }
+        }
+    }
 
     static func decode(_ data: Data, since: Date, now: Date) -> Update? {
         guard data.count <= 128 * 1024,
               let record = try? JSONDecoder().decode(Record.self, from: data) else { return nil }
         let issued = Date(timeIntervalSince1970: Double(record.time) / 1000)
         guard issued >= since, issued <= now.addingTimeInterval(2) else { return nil }
-        if record.signedIn == true { return Drive(rawValue: record.drive).map { .complete($0) } }
+        if record.signedIn == true {
+            guard let drive = Drive(rawValue: record.drive) else { return nil }
+            // JavaHost signals a confirmed scan before account/mobileinfo finishes.
+            if drive == .quark, record.quarkCookie?.nonempty != true || record.quarkServiceTicket?.nonempty != true {
+                return .confirmed
+            }
+            return .complete(drive)
+        }
         let expires = issued.addingTimeInterval(TimeInterval(min(180, max(0, record.seconds ?? 180))))
         guard expires > now else { return nil }
         // A plugin can write arbitrary files. Never render arbitrary links as sign-in codes.
@@ -62,7 +89,7 @@ struct JarLoginPrompt: Equatable {
 /// One watch per live player request. There is no global directory scan and no
 /// replay after restart. The file is atomically replaced by the embedded host.
 final class JarLoginWatch {
-    enum Event: Equatable { case code(JarLoginPrompt), signedIn, ended }
+    enum Event: Equatable { case code(JarLoginPrompt), quarkConfirmed, quarkReady, signedIn, ended }
     typealias Observer = (Event) -> Void
     private let folder: Int32
     private let filename = "login-prompt.json"
@@ -75,6 +102,7 @@ final class JarLoginWatch {
     private var last: JarLoginPrompt?
     private var until: Date?
     private var closed = false
+    private var confirmed = false
     private var authenticated = false
     private var failure: String?
 
@@ -110,7 +138,7 @@ final class JarLoginWatch {
         // The host can include account fields in its final notification. Remove only
         // this request's notification after JNI returns, preserving the plugin's own store.
         if removeCompleted, let update = JarLoginPrompt.decode(data, since: since, now: Date()),
-           case .complete(let drive) = update, !detail || drive == .quark {
+           let drive = update.receipt, !detail || drive == .quark {
             var current = stat()
             if fstatat(folder, filename, &current, AT_SYMLINK_NOFOLLOW) == 0,
                current.st_ino == attrs.st_ino, current.st_dev == attrs.st_dev {
@@ -120,18 +148,26 @@ final class JarLoginWatch {
         return data
     }
 
-    func poll(now: Date = Date()) {
-        let update = read().flatMap { JarLoginPrompt.decode($0, since: since, now: now) }
+    func poll(now: Date = Date(), final: Bool = false) {
+        let update = read(removeCompleted: final).flatMap { JarLoginPrompt.decode($0, since: since, now: now) }
         lock.lock()
         guard !closed, !authenticated else { lock.unlock(); return }
-        if case .complete(let drive) = update, drive == last?.drive {
-            authenticated = true
-            until = now.addingTimeInterval(20) // JavaHost automatically resumes the same play request.
-            last = nil
-            observe(.signedIn)
+        if let receipt = update?.receipt, receipt == last?.drive {
+            // A confirmation is not a completed login. Continue reading the same
+            // request, bounded even if the host only repeats the first message.
+            if !confirmed { until = now.addingTimeInterval(20) }
+            if case .confirmed = update {
+                if !confirmed { observe(.quarkConfirmed) }
+                confirmed = true
+            } else {
+                authenticated = true
+                last = nil
+                observe(receipt == .quark ? .quarkReady : .signedIn)
+            }
             lock.unlock()
             return
         }
+        if final || confirmed { lock.unlock(); return }
         if let until, now >= until {
             lock.unlock()
             abandon("扫码已过期，请重新选择线路")
@@ -180,8 +216,9 @@ final class JarLoginWatch {
     func close() { _ = finish(nil) }
 
     func requestFinished() {
+        // The final account marker may land less than one timer tick before JNI returns.
+        poll(final: true)
         close()
-        _ = read(removeCompleted: true)
     }
 
     private func finish(_ reason: String?) -> Bool {

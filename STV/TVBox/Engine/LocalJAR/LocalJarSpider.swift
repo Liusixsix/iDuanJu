@@ -98,8 +98,18 @@ final class LocalJarSpider: Spider {
         input["deadline"] = seconds ?? LocalJarOperation.request.seconds(site)
         let watch: JarLoginWatch?
         let isDetail = params["ids"] != nil
+        let start = ProcessInfo.processInfo.systemUptime
+        let stage: JarTiming.Stage? = isDetail ? .details : params["play"] != nil ? .playback : params["_warm"] != nil ? .initialize : nil
+        var success = false
+        defer { if let stage { JarTiming.record(stage, since: start, success: success) } }
         if (params["play"] != nil || isDetail), let folder = base["cache"] as? String {
+            let repoID = repo.id
             watch = JarLoginWatch(folder: URL(fileURLWithPath: folder), detail: isDetail, observe: { [weak self] event in
+                if event == .quarkConfirmed { JarTiming.record(.login, since: start) }
+                if event == .quarkReady {
+                    JarTiming.record(.accountReady, since: start)
+                    JarQuarkSession.invalidate(repoID)
+                }
                 DispatchQueue.main.async { [weak self] in
                     if case .code = event, self?.isCurrent(id) != true { return }
                     JarLoginPresenter.shared.update(event, request: id, site: self?.site.name ?? "", episode: episode) { [weak self] in
@@ -122,6 +132,7 @@ final class LocalJarSpider: Spider {
         do {
             let value = try host.request(input, check: check)
             if let reason = watch?.reason { throw TVBoxError(reason) }
+            success = true
             return value
         } catch {
             if let reason = watch?.reason { throw TVBoxError(reason) }
@@ -142,7 +153,9 @@ final class LocalJarSpider: Spider {
     }
 
     func window(_ event: [String: Any]) throws -> String {
-        try call(["spiderUI": event], seconds: 6)
+        let kind = event["kind"] as? String
+        defer { if kind == "item" || kind == "click" { JarQuarkSession.invalidate(repo.id) } }
+        return try call(["spiderUI": event], seconds: 6)
     }
 
     /// An inner plugin error or a missing list must not become a cached empty page.
@@ -198,10 +211,23 @@ final class LocalJarSpider: Spider {
             try check()
         }
         let episode = episodeIndex.map { JarQuark.Episode(site: uid, detail: detail, index: $0) }
-        return try call(["flag": flag, "play": id, "detailID": detail], episode: episode)
+        let raw = try call(["flag": flag, "play": id, "detailID": detail], episode: episode)
+        let started = ProcessInfo.processInfo.systemUptime
+        var recovered = false
+        defer { JarTiming.record(.address, since: started, success: recovered) }
+        let answer = try JarPlayback.normalize(raw, flag: flag) { handle in
+            try check()
+            let answer = try host.request(["command": "directMedia", "url": handle], check: check)
+            return try JarPlayback.direct(answer, allowed: JarProxy.publicMedia)
+        }
+        recovered = true
+        return answer
     }
 
-    func action(_ action: String) throws -> String { try call(["spiderAction": action]) }
+    func action(_ action: String) throws -> String {
+        defer { JarQuarkSession.invalidate(repo.id) }
+        return try call(["spiderAction": action])
+    }
 
     func liveContent(url: String) throws -> String {
         throw TVBoxError("本机 JAR 引擎暂不支持 liveContent 直播列表")

@@ -5,7 +5,7 @@ import CoreImage
 
 enum JarQuark {
     // Provider aliases used by mixed-drive JARs. Do not match 夸父追日 or ordinary titles.
-    private static let provider = TVBoxRegex(#"(^|[^\p{L}\p{N}])(夸父|夸克|Quark)(?=$|[^\p{L}]|云盘|网盘|线路|资源|分享|高清|超清|蓝光|原画|扫码|需登录|(?:智|原|无限)(?:[0-9]+|$))"#, .caseInsensitive)
+    private static let provider = TVBoxRegex(#"(^|[^\p{L}\p{N}])(夸父|夸克|Quark)(?=$|[^\p{L}]|云盘|网盘|线路|资源|分享|高清|超清|蓝光|原画|扫码|需登录|(?:智|智能|转码|原|无限)(?:[0-9]+|$))"#, .caseInsensitive)
     static let otherCloudAlias = TVBoxRegex(#"(^|[^\p{L}\p{N}])嘟嘟(?:无限|智|原)(?=\d|$)"#)
     static func matches(_ label: String) -> Bool { provider.test(label) }
 
@@ -54,32 +54,22 @@ enum JarQuark {
 
 @MainActor
 struct JarQuarkOpenButton: View {
-    let image: CGImage
-    @State private var verified: URL?
+    let verified: URL
     @State private var failed = false
 
     var body: some View {
         VStack(spacing: 8) {
-            if let verified {
-                Text("请在夸克里核对授权信息。确认后，站点可使用你的网盘账号。")
-                    .font(.footnote).foregroundStyle(.secondary)
-                Button("用夸克打开") {
-                    UIApplication.shared.open(verified, options: [.universalLinksOnly: true]) { ok in
-                        failed = !ok
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                if failed {
-                    Text("未能打开客户端，请用另一台设备上的夸克扫码。").font(.footnote)
+            Text("请在夸克里核对授权信息。确认后，站点可使用你的网盘账号。")
+                .font(.footnote).foregroundStyle(.secondary)
+            Button("用夸克打开") {
+                UIApplication.shared.open(verified, options: [.universalLinksOnly: true]) { ok in
+                    failed = !ok
                 }
             }
-        }
-        .task {
-            verified = nil
-            let result = await Task.detached(priority: .utility) { JarQuark.link(in: image) }.value
-            guard !Task.isCancelled else { return }
-            if result == nil { failed = false }
-            verified = result
+            .buttonStyle(.borderedProminent)
+            if failed {
+                Text("未能打开客户端，请用另一台设备上的夸克扫码。").font(.footnote)
+            }
         }
     }
 }

@@ -68,7 +68,7 @@ final class JarQuarkTests: XCTestCase {
         guard case .code(let code) = events.first else { return XCTFail("Missing detail sign-in") }
         XCTAssertEqual(code.drive, .quark)
         try post("quark", "", signedIn: true)
-        XCTAssertEqual(events.last, .signedIn)
+        XCTAssertEqual(events.last, .quarkConfirmed)
         watch.requestFinished()
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }

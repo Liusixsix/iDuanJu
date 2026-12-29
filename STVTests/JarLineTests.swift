@@ -29,15 +29,15 @@ final class JarLineTests: XCTestCase {
     func testNumberedDriveAliasesRemainAvailableAfterRegularRoutes() throws {
         let names = ["优汐智1", "优汐无限1", "夸父原2", "夸父智2", "线路A"]
         let result = try detail(names, names.map { _ in "opaque" })
-        XCTAssertEqual(result.lines.map(\.id), ["4", "2", "3", "0", "1"])
+        XCTAssertEqual(result.lines.map(\.id), ["4", "3", "2", "0", "1"])
     }
 
     func testQuarkPrecedesOtherCloudsWithoutDroppingManualChoices() throws {
         let labels = ["嘟嘟无限3", "夸父原1", "夸父智1", "夸父原2", "优汐智1", "夸克网盘", "Quark-2"]
         let values = labels.indices.map { "第一集$id\($0)" }
         let d = try detail(labels, values)
-        XCTAssertEqual(d.lines.map(\.id), ["1", "2", "3", "5", "6", "0", "4"])
-        XCTAssertEqual(d.episodes.first?.vid, "film#1#1#0")
+        XCTAssertEqual(d.lines.map(\.id), ["2", "1", "3", "5", "6", "0", "4"])
+        XCTAssertEqual(d.episodes.first?.vid, "film#1#2#0")
         let manual = try XCTUnwrap(d.lines.first { $0.id == "0" })
         XCTAssertEqual(manual.episodes.first?.vid, "film#1#0#0")
         XCTAssertEqual(try detail(labels, values, jar: false).lines.map(\.name), labels)

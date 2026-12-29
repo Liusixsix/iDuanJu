@@ -180,15 +180,23 @@ enum VodMapper {
     private static let drive = TVBoxRegex(#"(^|[^\p{L}\p{N}])(优汐|夸父|夸克|阿里|天翼|迅雷|百度|UC|Quark|Aliyun(?:Drive)?|Alipan|PikPak|Xunlei|Baidu|123Pan|115Pan)(?=$|[^\p{L}]|线路|资源|分享|高清|超清|蓝光|原画|(?:智|原|无限)(?:[0-9]+|$))"#, .caseInsensitive)
     private static let direct = TVBoxRegex(#"直连|直链|直播放|(^|[^a-z0-9])(hls|m3u8|mp4|direct)(?![a-z])"#, .caseInsensitive)
 
+    // The smart variant asks for a playable rendition; the original may require
+    // a separate download URL. Never change line IDs or the flag passed to Java.
+    private static let quarkSmart = TVBoxRegex(#"(夸父|夸克|quark)[ -]?(智|智能|转码)(?=\d|$|[ -])"#, .caseInsensitive)
+    private static func cloudRank(_ name: String) -> Int {
+        guard JarQuark.matches(name) else { return 5 }
+        return quarkSmart.test(name) ? 3 : 4
+    }
+
     private static func jarPriority(_ line: Line) -> Int {
         let name = line.flag
-        if name.contains("扫码") || name.contains("需登录") { return JarQuark.matches(name) ? 3 : 4 }
+        if name.contains("扫码") || name.contains("需登录") { return cloudRank(name) }
         if line.eps.allSatisfy({ e in
             let url = TVBoxUrl.vod(e.play).url
             return TVBoxUrl.isHttp(url) && TVBoxUrl.isVideo(url)
         }) { return 0 }
-        if JarQuark.matches(name) { return 3 }
-        if name.contains("网盘") || name.contains("云盘") || drive.test(name) || JarQuark.otherCloudAlias.test(name) { return 4 }
+        if JarQuark.matches(name) { return cloudRank(name) }
+        if name.contains("网盘") || name.contains("云盘") || drive.test(name) || JarQuark.otherCloudAlias.test(name) { return 5 }
         return direct.test(name) ? 1 : 2
     }
 

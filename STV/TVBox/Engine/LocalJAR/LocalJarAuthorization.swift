@@ -41,8 +41,9 @@ enum LocalJarAuthorization {
 
     static func setAllowed(_ allowed: Bool, for repoID: String, config: TVBoxConfig) {
         lock.lock()
-        defer { lock.unlock() }
         grants[repoID] = allowed ? ["config": fingerprint(config)] : nil
+        lock.unlock()
+        JarQuarkSession.invalidate(repoID)
     }
 
     /// A RepoRuntime holds a value snapshot. Compute its potentially large

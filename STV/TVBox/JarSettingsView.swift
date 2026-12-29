@@ -1,6 +1,35 @@
 import ImageIO
 import SwiftUI
 
+enum JarSettingsLogin: String {
+    case waiting = "正在等待夸克登录二维码…"
+    case scan = "请用夸克扫码，并在客户端确认授权"
+    case confirming = "正在等待站点确认登录，可手动刷新"
+    case success = "站点已确认夸克登录成功"
+    case failed = "夸克登录失败，请重新选择登录"
+    case expired = "二维码已失效，请重新选择登录"
+    case timeout = "未收到登录确认，请刷新状态或重新登录"
+
+    var finished: Bool { self == .success || self == .failed || self == .expired || self == .timeout }
+
+    // Only a plugin notification can confirm a login. Titles such as
+    // “已登录＋启用中”, clicks, navigation and empty windows never do.
+    static func signal(_ message: String) -> Self? {
+        let value = message.replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
+        func matches(_ pattern: String) -> Bool {
+            let prefix = #"^(?:(?:夸克|夸父|quark)(?:网盘|云盘)?[：:]?)?"#
+            return value.range(of: prefix + pattern + #"($|[！!。.,，：:])"#,
+                               options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        if matches(#"(?:扫码)?(?:登[录陆]|授权)成功"#) { return .success }
+        if matches(#"(?:扫码)?(?:登[录陆]|授权|扫码)(?:失败|被拒绝|已取消)"#) { return .failed }
+        if matches(#"(?:(?:登[录陆])?二维码|登[录陆])(?:已)?(?:过期|失效)"#) { return .expired }
+        if matches(#"(?:扫码|登[录陆]|授权)(?:已)?超时"#) { return .timeout }
+        if matches(#"(?:已扫码|扫码成功|等待确认)"#) { return .confirming }
+        return nil
+    }
+}
+
 /// Only render the frontmost PluginWindows dialog. Never forward arbitrary events,
 /// clipboard contents, links, form values or Android intents to the system.
 struct JarSettingsPage {
@@ -26,13 +55,13 @@ struct JarSettingsPage {
     }
 
     private typealias Object = [String: Any]
-    private(set) var rows: [Row] = []
+    fileprivate(set) var rows: [Row] = []
+    private(set) var signal: JarSettingsLogin?
     private(set) var notice = ""
     private(set) var waiting = false
     private var placeholder = false
     private var visited = 0
-    private var images = 0
-    var hasImage: Bool { images > 0 }
+    var hasImage: Bool { rows.contains { $0.image != nil } }
 
     init(_ raw: String) {
         guard raw.utf8.count <= 1_048_576,
@@ -40,9 +69,13 @@ struct JarSettingsPage {
             notice = "无法显示此站点的设置"
             return
         }
-        let notices = (reply["notices"] as? [String] ?? []).prefix(4).compactMap(Self.text)
-        let message = ["msg", "toast", "message", "error"].compactMap { Self.text(reply[$0]) }.first
-        notice = (notices + [message].compactMap { $0 }).joined(separator: "\n")
+        let notices = (reply["notices"] as? [String] ?? []).suffix(32).compactMap(Self.text)
+        let messages = ["msg", "toast", "message"].compactMap { Self.text(reply[$0]) }
+        let error = Self.text(reply["error"])
+        notice = (notices.suffix(4) + [error ?? messages.first].compactMap { $0 }).joined(separator: "\n")
+        let signals = (notices + messages).compactMap(JarSettingsLogin.signal)
+        signal = signals.last(where: { $0.finished }) ?? signals.last
+        if let error { signal = JarSettingsLogin.signal(error).flatMap { $0 == .success ? nil : $0 } }
         let ui = reply["ui"] as? Object
         if let window = (ui?["windows"] as? [Object])?.last, let id = Self.id(window["id"]) {
             if let title = Self.text(window["title"]) { rows.append(Row(text: title)) }
@@ -121,8 +154,7 @@ struct JarSettingsPage {
             placeholder = true
         case "image":
             guard let png = node["image"] as? String, !png.isEmpty else { placeholder = true; return }
-            guard images < 2, let image = Self.thumbnail(png) else { return }
-            images += 1
+            guard rows.filter({ $0.image != nil }).count < 2, let image = Self.thumbnail(png) else { return }
             rows.append(Row(text: "站点图片", action: action, image: image, imageID: LocalJarAuthorization.digest(png)))
         default: break
         }
@@ -143,41 +175,134 @@ struct JarSettingsPage {
 
 @MainActor
 final class JarSettingsPanel: ObservableObject, Identifiable {
-    typealias Send = ([String: Any]) async throws -> String
+    typealias Send = @MainActor ([String: Any]) async throws -> String
     let site: String
     @Published private(set) var page = JarSettingsPage("{}")
     @Published private(set) var busy = false
     @Published private(set) var revision = 0
-    var foreground = true
+    var foreground = true {
+        didSet {
+            if foreground, let expires, .now >= expires {
+                finishLogin(.timeout)
+                page.rows.removeAll { $0.image != nil }
+            }
+        }
+    }
     private let loginMenu: Bool
     @Published private(set) var showQuarkHint = false
+    @Published private(set) var login: JarSettingsLogin?
+    private(set) var verified: URL?
+    private var codeID: String?
+    private var invalidated = Set<String>()
+    private var otherImages = Set<String>()
+    private var scanConfirmed = false
+    private var expires: ContinuousClock.Instant?
+    private var poll: Task<Void, Never>?
+    private let onQuarkSignedIn: (@MainActor () -> Void)?
     private var send: Send?
 
-    init(_ site: String, loginMenu: Bool = false, send: @escaping Send) {
+    init(_ site: String, loginMenu: Bool = false, onQuarkSignedIn: (@MainActor () -> Void)? = nil, send: @escaping Send) {
         self.loginMenu = loginMenu
+        self.onQuarkSignedIn = onQuarkSignedIn
         self.site = site
         self.send = send
     }
 
     func update(_ event: JarSettingsPage.Event) async {
-        guard let send, foreground, event == .poll || page.rows.contains(where: { $0.action == event }) else { return }
+        // A slow poll must not swallow a tap. Recheck both ID and label after it returns.
+        let label = page.rows.first { $0.action == event }?.text
+        if let poll { await poll.value }
+        guard !busy, let send, foreground, !Task.isCancelled else { return }
+        if event != .poll {
+            guard let label, page.rows.contains(where: { $0.action == event && $0.text == label }) else { return }
+            let quark = JarQuark.matches(label) || ["登录夸克", "夸克登录", "登陆夸克", "夸克登陆"].contains(label)
+            let retry = login != nil && ["重试", "重新登录", "刷新二维码"].contains(label)
+            invalidateCode()
+            login = loginMenu && (quark || retry) ? .waiting : nil
+        }
         await load { try await send(event.fields) }
     }
 
     func load(automatic: Bool = false, _ request: () async throws -> String) async {
         guard !busy, send != nil else { return }
-        busy = true
-        defer { busy = false }
+        if !automatic { busy = true }
+        defer { if !automatic { busy = false } }
         let raw = try? await request()
         guard send != nil else { return }
         var next = JarSettingsPage(raw ?? "")
-        if next.waiting { next.waitForWindow(previous: page.waiting ? page.notice : "") }
+        if loginMenu || login != nil || next.hasImage {
+            await applyLogin(&next)
+            guard send != nil else { return }
+        }
+        if next.waiting, login == nil { next.waitForWindow(previous: page.waiting ? page.notice : "") }
         page = next
         if !automatic {
             showQuarkHint = false
             revision += 1
         }
-        if page.rows.isEmpty { await close() }
+        if page.rows.isEmpty, login == nil { await close() }
+    }
+
+    private func invalidateCode() {
+        if let codeID { invalidated.insert(codeID) }
+        codeID = nil
+        scanConfirmed = false
+        verified = nil
+        expires = nil
+    }
+
+    private func finishLogin(_ result: JarSettingsLogin) {
+        invalidateCode()
+        login = result
+        showQuarkHint = false
+        if result == .success { onQuarkSignedIn?() }
+    }
+
+    private func applyLogin(_ next: inout JarSettingsPage) async {
+        // A new snapshot must never revive a retired QR or replace a confirmed result.
+        if (login?.finished != true || login == .timeout) && !scanConfirmed {
+            for row in next.rows {
+                guard let image = row.image, let id = row.imageID, !invalidated.contains(id), !otherImages.contains(id) else { continue }
+                if id == codeID { break }
+                let link = await Task.detached(priority: .utility) { JarQuark.link(in: image) }.value
+                guard send != nil else { return }
+                guard let link else { otherImages.insert(id); continue }
+                if let codeID { invalidated.insert(codeID) }
+                codeID = id
+                verified = link
+                if expires == nil { expires = .now + .seconds(180) }
+                login = .scan
+                break
+            }
+        }
+        if login == nil {
+            // Other providers keep their own images without a Quark handoff.
+            next.rows.removeAll { $0.imageID.map(invalidated.contains) == true }
+            return
+        }
+        let stale = next.hasImage && !next.rows.contains { $0.imageID != nil && $0.imageID == codeID }
+        if let state = login, !state.finished {
+            if let result = next.signal, result.finished, !stale {
+                finishLogin(result)
+            } else if let expires, .now >= expires {
+                finishLogin(.timeout)
+            } else if next.signal == .confirming && !stale {
+                scanConfirmed = true
+                login = .confirming
+                verified = nil
+            } else if let codeID, !scanConfirmed {
+                // An empty snapshot can be transient. Never leave a missing code
+                // visible, but accept the same unexpired one if it returns.
+                login = next.rows.contains { $0.imageID == codeID } ? .scan : .confirming
+            }
+        } else if login == .timeout, !stale, next.signal == .success {
+            // A manual refresh may receive a late confirmation from this same session.
+            finishLogin(.success)
+        }
+        next.rows.removeAll {
+            if $0.image != nil { return login != .scan || $0.imageID != codeID }
+            return login != nil && $0.action == nil && ($0.text.contains("扫码") || $0.text.contains("扫描"))
+        }
     }
 
     /// Only poll the existing window. Never replay a tap or the plugin action.
@@ -187,13 +312,25 @@ final class JarSettingsPanel: ObservableObject, Identifiable {
         var attempts = 10
         for _ in 0..<90 {
             guard turn == revision, foreground, send != nil, !Task.isCancelled else { return }
-            guard ContinuousClock.now < limit, page.hasImage || attempts > 0 else { break }
-            attempts = page.hasImage ? 3 : attempts - 1
-            do { try await pause(page.hasImage ? 2_000_000_000 : 750_000_000) } catch { return }
+            if login?.finished == true { return }
+            let watching = page.hasImage || login == .scan || login == .confirming
+            guard ContinuousClock.now < limit, watching || attempts > 0 else { break }
+            attempts = watching ? 3 : attempts - 1
+            do { try await pause(watching ? 2_000_000_000 : 750_000_000) } catch { return }
             guard turn == revision, foreground, let send, !Task.isCancelled else { return }
-            await load(automatic: true) { try await send(JarSettingsPage.Event.poll.fields) }
+            let pending = Task { await self.load(automatic: true) { try await send(JarSettingsPage.Event.poll.fields) } }
+            poll = pending
+            await pending.value
+            poll = nil
         }
         guard turn == revision, foreground, !busy, send != nil, !Task.isCancelled else { return }
+        if let login {
+            if !login.finished {
+                finishLogin(.timeout)
+                page.rows.removeAll { $0.image != nil }
+            }
+            return
+        }
         if loginMenu, !page.hasImage, !page.rows.contains(where: {
             $0.action != nil && !["取消", "关闭", "返回"].contains($0.text)
         }) {
@@ -210,6 +347,8 @@ final class JarSettingsPanel: ObservableObject, Identifiable {
     func close() async {
         guard let send else { return }
         self.send = nil
+        invalidateCode()
+        page.rows.removeAll { $0.image != nil }
         // A cancelled poll must not cancel the cleanup request.
         await Self.cleanup(send).value
     }
@@ -230,13 +369,16 @@ struct JarSettingsView: View {
         let revision = panel.revision
         DSSheet(title: "站点设置", subtitle: panel.site, trailing: {
             if panel.busy { ProgressView() }
-            else if !panel.page.rows.isEmpty {
+            else if !panel.page.rows.isEmpty || panel.login != nil {
                 Button { Task { await panel.update(.poll) } } label: { MiniButtonLabel(title: "刷新") }
             }
         }, content: {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
-                    if !panel.page.notice.isEmpty {
+                    if let status = panel.login {
+                        Text(status.rawValue).font(.headline)
+                            .accessibilityIdentifier("tvbox.jar.login.status")
+                    } else if !panel.page.notice.isEmpty {
                         Text(verbatim: panel.page.notice).foregroundStyle(STVTheme.secondary)
                     }
                     if panel.showQuarkHint {
@@ -267,9 +409,8 @@ struct JarSettingsView: View {
                 label(row).frame(minHeight: 44).contentShape(Rectangle())
             }
         } else { label(row) }
-        if let image = row.image, phase == .active {
-            // Reuse one local QR scan while the host returns the same image.
-            JarQuarkOpenButton(image: image).id(row.imageID).frame(maxWidth: .infinity)
+        if row.image != nil, phase == .active, let url = panel.verified {
+            JarQuarkOpenButton(verified: url).id(row.imageID).frame(maxWidth: .infinity)
         }
     }
 
