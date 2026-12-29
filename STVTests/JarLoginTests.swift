@@ -113,6 +113,23 @@ final class JarLoginTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("login-prompt.json").path))
     }
 
+    func testDistinguishJarSourceFailuresWithoutExposingURLs() throws {
+        for (code, message, hint) in [
+            ("source_network", "Network request to test.invalid failed: UnknownHostException", "域名"),
+            ("source_network", "Connection refused 127.0.0.1:6678", "本机服务"),
+            ("source_empty", "", "有效内容"),
+            ("source_http", "server response", "HTTP 202"),
+            ("", "StringIndexOutOfBoundsException: Range [0, -1)", "解析站点"),
+            ("", "Child processes are unavailable on Apple mobile platforms", "外部程序")
+        ] {
+            let raw = RT.json(["errorCode": code, "error": message + " https://private.invalid", "status": 202])
+            XCTAssertThrowsError(try LocalJarHost.decode(raw)) {
+                XCTAssertTrue($0.localizedDescription.contains(hint))
+                XCTAssertFalse($0.localizedDescription.contains("invalid"))
+            }
+        }
+    }
+
     func testErrorsAndTimeoutBudgets() throws {
         let site = TVBoxSite(key: "a", name: "站点", type: 3, api: "csp_Test")
         XCTAssertEqual(LocalJarOperation.request.watchdogMs(site), 17_000)

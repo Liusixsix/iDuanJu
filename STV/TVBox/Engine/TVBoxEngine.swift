@@ -335,8 +335,10 @@ final class TVBoxEngine {
         }
         let queued = ProcessInfo.processInfo.systemUptime
         func run() async throws -> T {
-            try await host.operations.run(interactive: jar == .request && interactive) {
-                if interactive, jar == .request { JarTiming.record(.requestSlot, since: queued) }
+            // A user opening a site or category has the same queue priority
+            // and wait limit as a detail. Bulk search and speed probes opt out.
+            try await host.operations.run(interactive: interactive) {
+                if interactive { JarTiming.record(.requestSlot, since: queued) }
                 try Task.checkCancellation()
                 return try await invoke(jar.watchdogMs(ref.site))
             }
@@ -424,7 +426,10 @@ final class TVBoxEngine {
                 let o = try VodMapper.root(try await call(ref, "首页", jar: .browse) { try $0.homeContent(filter: ref.site.filterable) }, "首页")
                 // the recommended rail is a second call for most spiders; its failure or delay never hides the categories
                 let cms = ref.site.kind == .cmsJson || ref.site.kind == .cmsXml
-                if cms || (o.optJSONArray("list") ?? []).isEmpty {
+                // Local JavaHost already requests homeVideoContent. Re-entering
+                // its queue for the no-op fallback delays categories-only homes.
+                let merged = ref.site.kind == .jar && platform.jar is LocalJarHost
+                if !merged && (cms || (o.optJSONArray("list") ?? []).isEmpty) {
                     var early = VodMapper.home(o, uid, ref.site.categories, fix)
                     if cms { early.items = [] } // without covers
                     if !shown, !early.categories.isEmpty { show(Snapshot(value: early, fresh: false)) }

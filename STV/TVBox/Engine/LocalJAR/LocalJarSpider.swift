@@ -123,7 +123,13 @@ final class LocalJarSpider: Spider {
         let watch: JarLoginWatch?
         let isDetail = params["ids"] != nil
         let start = ProcessInfo.processInfo.systemUptime
-        let stage: JarTiming.Stage? = isDetail ? .details : params["play"] != nil ? .playback : params["_warm"] != nil ? .initialize : nil
+        let stage: JarTiming.Stage?
+        if isDetail { stage = .details }
+        else if params["play"] != nil { stage = .playback }
+        else if params["_warm"] != nil { stage = .initialize }
+        else if params.isEmpty { stage = .home }
+        else if params["t"] != nil { stage = .category }
+        else { stage = nil }
         var success = false
         var response: String?
         defer { if let stage { JarTiming.record(stage, since: start, success: success) } }
@@ -217,13 +223,14 @@ final class LocalJarSpider: Spider {
         let entries = root.optJSONArray("list")
         let classes = acceptsClasses ? root.optJSONArray("class") : nil
         let hasData = entries?.isEmpty == false || classes?.isEmpty == false
-        let error = root.string("error").trimmed
+        let failureField = ["error", "errorCode"].contains { key in
+            !["", "0", "false", "null"].contains(root.string(key).trimmed.lowercased())
+        }
         let code = J.int(root["code"])
-        let failed = (!error.isEmpty && !["0", "false", "null"].contains(error)) || code >= 400 || code < 0
+        let failed = failureField || code >= 400 || code < 0
         if !hasData, failed || (entries == nil && classes == nil) {
-            let reason = J.firstNonEmpty(failed ? error : "", root.string("msg"), root.string("message"))
-            let note = reason.isEmpty ? (acceptsClasses ? "没有返回分类或推荐列表" : "没有返回视频列表") : String(reason.prefix(160))
-            throw TVBoxError("「\(site.name)」\(title)\(note)")
+            let note = acceptsClasses ? "没有返回分类或推荐列表" : "没有返回视频列表"
+            throw LocalJarHost.sourceFailure(root, site: site.name, stage: title, fallback: note)
         }
         return text
     }

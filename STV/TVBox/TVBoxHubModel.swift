@@ -64,7 +64,10 @@ final class VodFeed: ObservableObject {
         unfinished = loadingPage == 1
         loading = cells.isEmpty
     }
-    func retry() { if cells.isEmpty { start(1, force: true) } else { start(page + 1) } }
+    func retry() {
+        if cells.isEmpty || loadingPage == 1 { start(1, force: true) }
+        else { start(page + 1) }
+    }
     func reload() async {
         start(1, force: true)
         await job?.value
@@ -131,6 +134,7 @@ final class SitePane: ObservableObject {
     /// Open `vod_tag=folder` entries, innermost last.
     @Published private(set) var folders: [VodItem] = []
     @Published private var picks: [String: [String: String]] = [:]
+    private let isJar: Bool
     private var home: VodHome?
     private var feeds: [(key: FeedKey, feed: VodFeed)] = []
     private var job: Task<Void, Never>?
@@ -140,12 +144,26 @@ final class SitePane: ObservableObject {
     init(_ uid: String, engine: TVBoxEngine = TVBoxStore.engine) {
         self.uid = uid
         self.engine = engine
+        isJar = engine.site(uid)?.site.kind == .jar
     }
     deinit { job?.cancel() }
 
     /// 推荐 stays in place while its list may still arrive (categories come first).
     var tabs: [VodCategory] { (!cells.isEmpty || (loading && category.isEmpty) ? [Self.recommended] : []) + categories }
     var tab: VodCategory { category.isEmpty ? Self.recommended : categories.first { $0.id == category } ?? Self.recommended }
+
+    /// The hub retains panes for scroll position. A hidden JAR pane must not
+    /// retain a native request slot. Leave finished lists and selections intact.
+    func suspendJarLoads() {
+        guard isJar else { return }
+        if loading, let current = job {
+            turn += 1
+            job = nil
+            current.cancel()
+            loading = home == nil
+        }
+        for item in feeds { item.feed.leave() }
+    }
 
     func ensure() { if job == nil || (home == nil && !loading) { load(force: false) } }
     func reload() async {
@@ -184,7 +202,8 @@ final class SitePane: ObservableObject {
             cells = VodCell.unique(next.items, &known)
             categories = next.categories
         }
-        // a site without recommendations opens on its first category
+        // Wait for home to finish before starting another request on the same
+        // serial spider. Otherwise one site can occupy both native slots.
         guard s.fresh else { return }
         let valid = category.isEmpty ? !cells.isEmpty : categories.contains { $0.id == category }
         if !valid { category = cells.isEmpty ? categories.first?.id ?? "" : "" }
@@ -487,6 +506,11 @@ final class TVBoxHubModel: ObservableObject {
         pickedJarStamp = repo.jarAllowed ? TVBoxStore.stamp(repo) : nil
         pickedSite = uid
         TVBoxStore.shared.setLastSite(repo.id, uid)
+    }
+
+    func activateSite(_ selected: SitePane?) {
+        for item in sites where item.pane !== selected { item.pane.suspendJarLoads() }
+        selected?.ensure()
     }
 
     func site(_ uid: String, _ stamp: String) -> SitePane {

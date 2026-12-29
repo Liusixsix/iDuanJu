@@ -184,7 +184,10 @@ struct VodPages: View {
                 .id(ObjectIdentifier(pane))
             }
         }
-        .task(id: Start(pane: ObjectIdentifier(pane), open: block == nil)) { if block == nil { pane.ensure() } }
+        .task(id: Start(pane: ObjectIdentifier(pane), open: block == nil)) {
+            guard !Task.isCancelled else { return }
+            hub.activateSite(block == nil ? pane : nil)
+        }
     }
 }
 
@@ -204,7 +207,7 @@ private struct JarLoadingNotice: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).dsFont(14, .semibold, relativeTo: .subheadline).foregroundStyle(STVTheme.text)
                 if slow {
-                    Text("首次加载要转换 JAR，可能需要一分钟。重试会重新发起请求。")
+                    Text("正在等待站点响应，首次打开还需初始化插件。可切换站点，或重试当前请求。")
                         .dsFont(13, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }

@@ -1077,6 +1077,77 @@ final class TVBoxEngineTests: XCTestCase {
         XCTAssertTrue(TVBoxStub.seen.isEmpty)
     }
 
+    @MainActor func testSwitchingToThirdJarReleasesSlowHomeSlots() async throws {
+        struct NoAccounts: JarQuarkVault.Storage {
+            func read(_ scope: JarQuarkVault.Scope) -> Data? { nil }
+            func write(_ data: Data, to scope: JarQuarkVault.Scope) { XCTFail("Unexpected login") }
+            func remove(_ scope: JarQuarkVault.Scope) {}
+            func jars(_ service: String) -> [String] { [] }
+        }
+        let id = UUID().uuidString
+        let sites = ["a", "b", "c"].map { TVBoxSite(key: $0, name: $0, type: 3, api: "csp_" + $0) }
+        let config = TVBoxConfig(spider: "clan://localhost/slow.jar", sites: sites)
+        try JarFixture.jar().write(to: tmp.appendingPathComponent("local/slow.jar"))
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: id))
+        let vault = JarQuarkVault(storage: NoAccounts(), defaults: prefs)
+        let entered = expectation(description: "Both slow homes reached the native adapter")
+        entered.expectedFulfillmentCount = 2
+        let release = DispatchSemaphore(value: 0)
+        let fast = Counter(), cancelled = Counter()
+        let host = LocalJarHost(directory: tmp.appendingPathComponent("jar"), vault: vault) { raw in
+            let input = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+            if input["command"] as? String == "cancel" {
+                cancelled.add()
+                release.signal()
+                return #"{"result":{}}"#
+            }
+            let params = try XCTUnwrap(input["params"] as? [String: Any])
+            if params["_warm"] != nil { return #"{"result":{}}"# }
+            let key = try XCTUnwrap(input["key"] as? String)
+            if key == "c" { fast.add() }
+            else if cancelled.value == 0 {
+                entered.fulfill()
+                _ = release.wait(timeout: .now() + 12)
+            }
+            return #"{"result":{"list":[{"vod_id":"1","vod_name":"离线视频"}]}}"#
+        }
+        let local = makeEngine(jarHost: host)
+        defer {
+            release.signal()
+            release.signal()
+            local.shutdown()
+            LocalJarAuthorization.setAllowed(false, for: id, config: config)
+            prefs.removePersistentDomain(forName: id)
+        }
+        LocalJarAuthorization.setAllowed(true, for: id, config: config)
+        local.setRepos([RepoRuntime(id, "离线", config, trusted: true, allowPrivate: false, local: true)], active: id)
+        let hub = TVBoxHubModel(engine: local)
+        let a = hub.site(TVBoxConfig.siteUid(id, "a"), "stamp")
+        let b = hub.site(TVBoxConfig.siteUid(id, "b"), "stamp")
+        defer { withExtendedLifetime((hub, a, b)) {} }
+        a.ensure()
+        b.ensure()
+        await fulfillment(of: [entered], timeout: 4)
+
+        // Keep the old panes alive just like the hub when switching to C.
+        let c = hub.site(TVBoxConfig.siteUid(id, "c"), "stamp")
+        hub.activateSite(c)
+        for _ in 0..<150 where fast.value == 0 { try await Task.sleep(nanoseconds: 10_000_000) }
+        let openedBeforeRelease = fast.value == 1 && cancelled.value > 0
+        // Always let the old requests drain, including on the original failing implementation.
+        release.signal()
+        release.signal()
+        for _ in 0..<200 where c.loading { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(openedBeforeRelease, "C could not start until the two abandoned home requests were released")
+        XCTAssertEqual(c.cells.map(\.item.title), ["离线视频"])
+        XCTAssertNil(c.error)
+        hub.activateSite(a)
+        for _ in 0..<200 where a.loading { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(a.cells.map(\.item.title), ["离线视频"], "A can be loaded again after switching back")
+        XCTAssertEqual(c.cells.map(\.item.title), ["离线视频"], "A finished pane keeps its cards")
+        XCTAssertTrue(TVBoxStub.seen.isEmpty)
+    }
+
     @MainActor func testLocalJarHomePopulatesCardsAndSurvivesSwitchingSites() async throws {
         let id = UUID().uuidString
         let c = try config(#"{"spider":"clan://localhost/local.jar","sites":[{"key":"a","type":3,"api":"csp_Offline"},{"key":"b","type":3,"api":"csp_Slow"}]}"#, "clan://localhost/config.json")

@@ -96,15 +96,43 @@ final class LocalJarHost: JarHost {
         return try Self.decode(reply)
     }
 
-    private static func failure(_ code: String, _ message: String) -> TVBoxError {
+    /// Even a successful JavaHost envelope may contain a plugin error.
+    static func sourceFailure(_ root: JSONObject, site: String, stage: String, fallback: String) -> TVBoxError {
+        let error = root.string("error").trimmed
+        let hint = ["0", "1", "true", "false", "null"].contains(error.lowercased()) ? "" : error
+        let reason = J.firstNonEmpty(hint, root.string("msg"), root.string("message"))
+        if let known = knownFailure(root.string("errorCode"), reason, status: root["status"] as? Int) {
+            return known
+        }
+        // Keep short localized plugin hints, never opaque data or addresses.
+        let safe = reason.range(of: #"^[\p{Han}，。：！、 ]{1,80}$"#, options: .regularExpression) != nil
+        return TVBoxError("「\(site)」\(stage)\(safe ? reason : fallback)")
+    }
+
+    private static func knownFailure(_ code: String, _ message: String, status: Int? = nil) -> TVBoxError? {
         let reason = (code + " " + message).lowercased()
-        if reason.contains("emptycontent") || reason.contains("returned no content") || reason.contains("no video details") {
+        if code == "source_http", let status, (100...599).contains(status) {
+            return TVBoxError("站点返回 HTTP \(status)，未取得可用内容，请稍后再试或换站")
+        }
+        if reason.contains("unknownhost") || reason.contains("unable to resolve host") {
+            return TVBoxError("无法解析站点域名，请检查网络或更换站点")
+        }
+        if reason.contains("child processes are unavailable") || reason.contains("cannot run program") {
+            return TVBoxError("此插件需要启动外部程序，iOS 不支持此操作，请更换站点")
+        }
+        if reason.contains("stringindexoutofbounds") || reason.contains("jsonexception") {
+            return TVBoxError("插件未能解析站点返回的数据，请更新订阅或更换站点")
+        }
+        if code == "source_empty" || reason.contains("emptycontent") || reason.contains("returned no content") || reason.contains("no video details") {
             return TVBoxError("站点没有返回有效内容，请换一个站点或线路")
         }
         if reason.contains("timeout") || reason.contains("timed out") || reason.contains("deadline") {
             return TVBoxError("站点请求超时，请重试或切换线路")
         }
-        if reason.contains("unknownhost") || reason.contains("connectexception") || reason.contains("network request") {
+        if code == "source_network" || reason.contains("connectexception") || reason.contains("network request") || reason.contains("connection refused") {
+            if reason.contains("127.0.0.1") || reason.contains("localhost") {
+                return TVBoxError("插件依赖的本机服务未能连接，请更换站点")
+            }
             return TVBoxError("无法连接站点，请检查网络或更换来源")
         }
         if reason.contains("android_screen") || reason.contains("android.app.activity") || reason.contains("startactivity") {
@@ -116,8 +144,14 @@ final class LocalJarHost: JarHost {
         if reason.contains("busy") || reason.contains("stuck") {
             return TVBoxError("该站点还在处理上一个请求，请稍后重试")
         }
+        return nil
+    }
+
+    private static func failure(_ code: String, _ message: String, status: Int?) -> TVBoxError {
+        if let known = knownFailure(code, message, status: status) { return known }
         // Do not display plugin URLs or credentials in a player error.
         let hint = message.isEmpty ? code : message
+        let reason = hint.lowercased()
         if reason.contains("://") || reason.contains("token") || reason.contains("cookie") || reason.contains("ticket") || reason.contains("password") {
             return TVBoxError("站点解析失败，请切换线路")
         }
@@ -132,7 +166,7 @@ final class LocalJarHost: JarHost {
         let message = obj["error"] as? String ?? ""
         if !code.isEmpty || !message.isEmpty {
             if code.lowercased().contains("cancel") { throw CancellationError() }
-            throw failure(code, message)
+            throw failure(code, message, status: obj["status"] as? Int)
         }
         guard let result = obj["result"], !(result is NSNull) else { throw TVBoxError("JAR 站点没有返回结果") }
         if let text = result as? String { return text }

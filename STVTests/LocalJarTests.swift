@@ -139,9 +139,20 @@ final class LocalJarTests: XCTestCase {
         XCTAssertTrue(try home().contains("示例"))
         XCTAssertTrue(try category().contains("示例"))
         XCTAssertTrue(try search().contains("示例"))
+        envelope = #"{"result":{"list":[],"errorCode":"source_network","error":true,"message":"UnknownHostException"}}"#
+        XCTAssertThrowsError(try home()) { XCTAssertTrue($0.localizedDescription.contains("域名")) }
+        XCTAssertThrowsError(try category()) { XCTAssertTrue($0.localizedDescription.contains("域名")) }
         envelope = #"{"result":"{\"list\":[]}"}"#
         XCTAssertEqual(try category(), #"{"list":[]}"#)
         XCTAssertEqual(try search(), #"{"list":[]}"#)
+    }
+
+    func testJarDetailErrorKeepsTheCauseWithoutShowingTheAddress() throws {
+        let object = JSONObject(["list": [], "message": "UnknownHostException https://private.invalid"])
+        XCTAssertThrowsError(try VodMapper.detail(object, "u", "detail", site, { $0 })) {
+            XCTAssertTrue($0.localizedDescription.contains("域名"))
+            XCTAssertFalse($0.localizedDescription.contains("private.invalid"))
+        }
     }
 
     #if !targetEnvironment(simulator)

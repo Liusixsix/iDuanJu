@@ -161,7 +161,7 @@ final class SpiderSession {
             return s
         } catch {
             // an initialisation that somebody stopped says nothing about the site
-            locked { if !halted, !(error is SpiderTimeout), !(error is SpiderStopped) { initError = error; initErrorAt = Date() } }
+            locked { if !halted, !(error is SpiderTimeout), !(error is SpiderStopped), !(error is CancellationError) { initError = error; initErrorAt = Date() } }
             throw error
         }
     }

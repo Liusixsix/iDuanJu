@@ -223,7 +223,12 @@ enum VodMapper {
     }
 
     static func detail(_ o: JSONObject, _ uid: String, _ id: String, _ site: TVBoxSite, _ fix: (String) -> String) throws -> HGSeriesDetail {
-        guard let v = J.arr(o["list"]).first as? JSONObject else { throw ProviderError.upstream(o.string("msg").nonEmptyOr("站点没有返回详情")) }
+        guard let v = J.arr(o["list"]).first as? JSONObject else {
+            if site.kind == .jar {
+                throw LocalJarHost.sourceFailure(o, site: site.name, stage: "详情", fallback: "没有返回影片详情，请更换站点")
+            }
+            throw ProviderError.upstream(o.string("msg").nonEmptyOr("站点没有返回详情"))
+        }
         let title = plain(s(v["vod_name"], 200))
         var seen = Set<String>()
         var tags: [String] = []
