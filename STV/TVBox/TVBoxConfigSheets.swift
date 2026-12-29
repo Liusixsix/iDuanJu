@@ -225,13 +225,13 @@ struct TVBoxJarSection: View {
             }
             .accessibilityIdentifier("tvbox.jar.status")
             if let repo, repo.hasJar {
-                DSToggleRow("允许此配置运行 JAR", isOn: Binding(
+                DSToggleRow("本次允许此配置运行 JAR", isOn: Binding(
                     get: { repo.jarAllowed },
                     set: { on in
                         if on { authorizing = repo }
                         else { TVBoxStore.shared.setJarAllowed(repo, false) }
                     }
-                ), icon: "lock.shield", subtitle: repo.trusted ? "仅限本机，可随时关闭" : "请先信任当前配置")
+                ), icon: "lock.shield", subtitle: repo.trusted ? "重启应用后自动关闭" : "请先信任当前配置")
                 .disabled(!repo.jarAllowed && (!repo.trusted || !available))
                 .accessibilityIdentifier("tvbox.jar.allow")
             }
@@ -243,7 +243,7 @@ struct TVBoxJarSection: View {
     private var footer: String {
         guard LocalJarHost.isAvailable else { return LocalJarHost.unavailableReason }
         if repo?.hasJar == true {
-            return "JAR 可使用本应用的权限。只授权来源可靠的配置。部分依赖特定系统组件的站点可能无法运行。"
+            return "只授权可靠来源。JAR 可使用本应用的权限，加载站点、搜索或测速时都可能运行。"
         }
         return "当前没有 JAR 点播站点。导入后需要单独授权才能在本机运行。"
     }

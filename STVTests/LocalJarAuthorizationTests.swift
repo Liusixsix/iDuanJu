@@ -1,6 +1,26 @@
 import XCTest
 @testable import STV
 
+/// The exact v1 defaults payload for one plain-ext site, with no headers or live sources.
+struct LegacyJarGrantFixture {
+    let id = UUID().uuidString
+    let site = TVBoxSite(key: "legacy", name: "旧站点", type: 3, api: "csp_Legacy", ext: "plain")
+    var config: TVBoxConfig { TVBoxConfig(spider: "https://site.example/legacy.jar", sites: [site]) }
+    var key: String { "local.jar.v1." + LocalJarAuthorization.digest(id) }
+
+    func install() throws {
+        let fields = [[config.spider], ["site", site.key, site.api, site.jar, site.ext]]
+        let bytes = try JSONEncoder().encode(fields)
+        let fingerprint = LocalJarAuthorization.digest(String(decoding: bytes, as: UTF8.self))
+        UserDefaults.standard.set(["config": fingerprint], forKey: key)
+    }
+
+    func remove() {
+        UserDefaults.standard.removeObject(forKey: key)
+        LocalJarAuthorization.setAllowed(false, for: id, config: config)
+    }
+}
+
 /// Offline permission checks. No fixture needs to execute code or fetch an archive.
 final class LocalJarAuthorizationTests: XCTestCase {
     private func fixture() -> TVBoxConfig {
@@ -16,6 +36,23 @@ final class LocalJarAuthorizationTests: XCTestCase {
                       api: "csp_Live", ext: "first", jar: "https://test.example/live.jar")
         ]
         return config
+    }
+
+    @MainActor func testMatchingV1GrantCannotRestorePermissionAfterRelaunch() throws {
+        let old = LegacyJarGrantFixture()
+        defer { old.remove() }
+        try old.install()
+        let record = RepoRecord(id: old.id, name: "已信任", url: "https://site.example/config", trust: .trusted)
+        let runtime = RepoRuntime(old.id, record.name, old.config, trusted: true, allowPrivate: false)
+        XCTAssertNotNil(UserDefaults.standard.dictionary(forKey: old.key)?["config"])
+        XCTAssertFalse(TVBoxRepo(record, old.config).jarAllowed)
+        XCTAssertFalse(LocalJarAuthorization.isAllowed(old.id, config: old.config))
+        XCTAssertThrowsError(try LocalJarAuthorization.verify(runtime, source: old.config.spider))
+
+        LocalJarAuthorization.setAllowed(true, for: old.id, config: old.config)
+        XCTAssertNoThrow(try LocalJarAuthorization.verify(runtime, source: old.config.spider))
+        LocalJarAuthorization.setAllowed(false, for: old.id, config: old.config)
+        XCTAssertThrowsError(try LocalJarAuthorization.verify(runtime, source: old.config.spider))
     }
 
     func testGrantIsBoundToRepoAndCanBeRevoked() {

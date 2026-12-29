@@ -459,9 +459,19 @@ final class TVBoxHubModel: ObservableObject {
     @Published var mode: HubMode = .vod
     @Published var message: String?
     @Published private(set) var acting = false
+    // A saved station is a preference, never a request to launch native code.
+    @Published private(set) var pickedSite: String?
+    @Published var pickedLive: String?
+    var pickedJarStamp: String?
     let search = VodSearch()
     private var sites: [(key: String, pane: SitePane)] = []
     private var lives: [(key: String, pane: LivePane)] = []
+
+    func pickSite(_ uid: String, in repo: TVBoxRepo) {
+        pickedJarStamp = repo.jarAllowed ? TVBoxStore.stamp(repo) : nil
+        pickedSite = uid
+        TVBoxStore.shared.setLastSite(repo.id, uid)
+    }
 
     func site(_ uid: String, _ stamp: String) -> SitePane {
         let key = stamp + "|" + uid
@@ -488,7 +498,7 @@ final class TVBoxHubModel: ObservableObject {
         let store = TVBoxStore.shared
         search.clear()
         site(item.uid, TVBoxStore.stamp(store.activeRepo)).enter(item)
-        if let r = store.activeRepo { store.setLastSite(r.id, item.uid) }
+        if let r = store.activeRepo { pickSite(item.uid, in: r) }
     }
 
     private func act(_ item: VodItem) {

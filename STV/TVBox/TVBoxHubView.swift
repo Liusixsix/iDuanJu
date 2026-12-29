@@ -18,24 +18,38 @@ struct TVBoxHubView: View {
         let lives: [TVBoxLiveRef]
         let site: TVBoxSiteRef?
         let live: TVBoxLiveRef?
+        let block: SiteBlock?
 
-        @MainActor init(_ store: TVBoxStore, adult: Bool) {
+        @MainActor init(_ store: TVBoxStore, hub: TVBoxHubModel, adult: Bool) {
             let repo = store.activeRepo
             let sites = repo.map { store.visibleSites($0, adult: adult) } ?? []
             let lives = repo.map { store.visibleLives($0) } ?? []
             let lastSite = repo.flatMap { store.state.lastSite[$0.id] }, lastLive = repo.flatMap { store.state.lastLive[$0.id] }
-            var site = sites.first { $0.uid == lastSite }
-            if site == nil { site = sites.first { repo?.block($0.site.kind) == nil } }
+            // Keep explicit choices, including a blocked row the user wants to inspect.
+            // A remembered JAR must not hide a working site or start itself after a grant.
+            let previous = sites.first { $0.uid == lastSite }
+            var site = previous.flatMap { s in
+                s.uid == hub.pickedSite || (s.site.kind != .jar && repo?.block(s.site.kind) == nil) ? s : nil
+            }
+            if site == nil { site = sites.first { $0.site.kind != .jar && repo?.block($0.site.kind) == nil } }
+            if site == nil { site = previous ?? sites.first }
             self.repo = repo
             self.sites = sites
             self.lives = lives
-            self.site = site ?? sites.first
-            live = lives.first { $0.uid == lastLive } ?? lives.first
+            self.site = site
+            live = lives.first { $0.uid == lastLive && ($0.live.kind != .jar || $0.uid == hub.pickedLive) }
+                ?? lives.first { $0.live.kind != .jar && $0.live.kind.flatMap { repo?.block($0) } == nil }
+                ?? lives.first
             stamp = TVBoxStore.stamp(repo)
+            if let site, let reason = repo?.block(site.site.kind) {
+                block = reason
+            } else if let site, site.site.kind == .jar, site.uid != hub.pickedSite || stamp != hub.pickedJarStamp {
+                block = .jarManual
+            } else {
+                block = nil
+            }
         }
 
-        /// The current site cannot run yet.
-        @MainActor var block: SiteBlock? { site.flatMap { s in repo?.block(s.site.kind) } }
         @MainActor var searchable: [String] {
             guard let repo else { return [] }
             return sites.filter { $0.site.searchable && repo.block($0.site.kind) == nil }.map(\.uid)
@@ -43,7 +57,7 @@ struct TVBoxHubView: View {
     }
 
     var body: some View {
-        let s = Subject(store, adult: gate.unlocked)
+        let s = Subject(store, hub: hub, adult: gate.unlocked)
         content(s)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .liquidTopBar { header(s) }
@@ -57,7 +71,10 @@ struct TVBoxHubView: View {
             .dsDialog("提示", isPresented: Binding(get: { hub.message != nil }, set: { if !$0 { hub.message = nil } }), message: hub.message) {
                 [.primary("知道了", disabled: { false }, {})]
             }
-            .compatOnChange(of: s.stamp) { hub.search.clear() }
+            .compatOnChange(of: s.stamp) {
+                hub.pickedJarStamp = nil
+                hub.search.clear()
+            }
             .task(id: "\(s.repo?.id ?? "")|\(s.sites.isEmpty)|\(s.lives.isEmpty)") {
                 if s.sites.isEmpty && !s.lives.isEmpty { hub.mode = .live } else if s.lives.isEmpty && !s.sites.isEmpty { hub.mode = .vod }
             }
@@ -133,7 +150,7 @@ struct TVBoxHubView: View {
 
     private func trustBanner(_ repo: TVBoxRepo) -> some View {
         let message = repo.trusted
-            ? "「\(repo.name)」中的 JAR 需要单独授权才能在本机运行"
+            ? "「\(repo.name)」本次尚未启用 JAR，重启应用后需重新授权"
             : "「\(repo.name)」包含代码，请确认来源可靠后再信任"
         return Button { requestAccess(repo) } label: {
             HStack(spacing: 10) {
@@ -177,7 +194,10 @@ struct TVBoxHubView: View {
 
     @ViewBuilder private func vod(_ repo: TVBoxRepo, _ s: Subject) -> some View {
         if let site = s.site {
-            VodPages(pane: hub.site(site.uid, s.stamp), search: hub.search, hub: hub, repo: repo, site: site, block: s.block) { requestAccess(repo) }
+            VodPages(pane: hub.site(site.uid, s.stamp), search: hub.search, hub: hub, repo: repo, site: site, block: s.block) {
+                if s.block == .jarManual { hub.pickSite(site.uid, in: repo) }
+                else { requestAccess(repo) }
+            }
         } else {
             HubState("没有可用的点播站点", systemImage: "film.stack", message: "可以在配置里启用站点，或换一个配置。", actionTitle: "去配置管理") { Router.push(.tvboxConfig) }
         }
@@ -205,7 +225,7 @@ struct TVBoxHubView: View {
                 picking = false
                 switch choice {
                 case .site(let uid):
-                    store.setLastSite(repo.id, uid)
+                    hub.pickSite(uid, in: repo)
                     hub.search.clear()
                 case .config: Router.push(.tvboxConfig)
                 }
@@ -216,6 +236,7 @@ struct TVBoxHubView: View {
                 Router.push(.tvboxConfig)
             }) { uid in
                 picking = false
+                hub.pickedLive = uid
                 store.setLastLive(repo.id, uid)
             }
         }
@@ -261,7 +282,9 @@ struct VodBlocked: View {
         case .trust:
             HubState("\(kind.badge) 站点尚未启用", systemImage: "shield.lefthalf.filled", message: "这个站点的代码需要你先信任「\(repo.name)」才会运行。", actionTitle: "信任配置", action: onTrust)
         case .jarAuthorization:
-            HubState("尚未允许在本机运行 JAR", systemImage: "lock.shield", message: "「\(repo.name)」已信任。运行本站的 JAR 还需单独授权。", actionTitle: "查看授权", action: onTrust)
+            HubState("本次尚未启用 JAR", systemImage: "lock.shield", message: "「\(repo.name)」已信任。运行 JAR 需单独授权，重启应用后自动关闭。", actionTitle: "查看授权", action: onTrust)
+        case .jarManual:
+            HubState("本站需要手动加载", systemImage: "cpu", message: "本次已允许运行 JAR。如果此前加载本站时应用异常退出，请切换站点。", actionTitle: "加载本站", action: onTrust)
         case .jarUnavailable:
             HubState("本机 JAR 引擎不可用", systemImage: "cpu", message: LocalJarHost.unavailableReason, actionTitle: "查看配置") { Router.push(.tvboxConfig) }
         case .python:

@@ -2,12 +2,22 @@
 # Pinned Gnoix binary dependency. Never fetch or execute a TVBox site's code at build time.
 set -euo pipefail
 [[ "$PLATFORM_NAME" == iphoneos ]] || exit 0
-payload="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/LocalJAR"
+root="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+payload="$root/LocalJAR"
+# Statically linked OpenJDK computes java.home from the main executable BEFORE
+# reading -Djava.home. Only the two owned subdirectories are mirrored.
+mkdir -p "$DERIVED_FILE_DIR/LocalJAR-empty"
+clear_runtime() {
+    if [[ -d "$1" ]]; then
+        rsync -a --delete "$DERIVED_FILE_DIR/LocalJAR-empty/" "$1/"
+    fi
+}
 if [[ "$IDJ_JAR" == NO ]]; then
     # Do not ship stale resources when switching the build setting without cleaning.
-    if [[ -d "$payload" ]]; then
-        mkdir -p "$DERIVED_FILE_DIR/LocalJAR-empty"
-        rsync -a --delete "$DERIVED_FILE_DIR/LocalJAR-empty/" "$payload/"
+    if [[ -f "$payload/runtime-version" ]]; then
+        clear_runtime "$root/lib"
+        clear_runtime "$root/JavaHost"
+        clear_runtime "$payload"
     fi
     exit 0
 fi
@@ -45,6 +55,12 @@ done
 xcrun --sdk iphoneos clang -target "arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET" -isysroot "$SDKROOT" \
     -fobjc-arc -fblocks -O2 -I "$runtime/include" -c "$base/TvboxAppleRuntime.m" -o "$dir/TvboxAppleRuntime.o"
 mkdir -p "$payload"
-rsync -a --delete --exclude='._*' "$runtime/Resources/" "$payload/"
+for component in lib JavaHost; do
+    # Clear only this runtime's old nested location when upgrading the build.
+    clear_runtime "$payload/$component"
+    mkdir -p "$root/$component"
+    rsync -a --delete --exclude='._*' "$runtime/Resources/$component/" "$root/$component/"
+done
+test -s "$root/lib/lib/modules" && test -s "$root/JavaHost/host.jar" || exit 1
 cp "$base/NOTICE" "$SRCROOT/LICENSE" "$payload/"
 cp "$runtime/runtime-version" "$payload/"

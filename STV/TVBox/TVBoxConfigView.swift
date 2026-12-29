@@ -265,7 +265,7 @@ struct TVBoxConfigView: View {
     }
 
     private static func trustNote(_ repo: TVBoxRepo) -> String {
-        let scripts = repo.hasJar ? "运行 JAR 需要单独授权，取消信任也会撤销授权" : "允许运行此配置中的脚本"
+        let scripts = repo.hasJar ? "每次启动应用都需单独启用 JAR，取消信任会撤销授权" : "允许运行此配置中的脚本"
         guard !PythonRuntime.isAvailable, repo.sites.contains(where: { $0.site.kind == .py }) else { return scripts }
         return "\(scripts)（\(PythonRuntime.missingMessage)）"
     }
@@ -320,8 +320,8 @@ struct TVBoxConfigView: View {
         Color.clear.frame(height: 10)
         ForEach(repo.lives) { l in
             let block = l.live.kind.flatMap { repo.block($0) }
-            let note = l.live.kind == .jar ? "已授权本机运行" : l.live.url.nonEmptyOr(l.live.api.nonEmptyOr("配置内置"))
-            TVBoxRow(title: l.live.name, note: block?.note ?? note, warn: block != nil) {
+            let note = l.live.kind == .jar ? "本机引擎暂不支持 JAR 直播" : (block?.note ?? l.live.url.nonEmptyOr(l.live.api.nonEmptyOr("配置内置")))
+            TVBoxRow(title: l.live.name, note: note, warn: l.live.kind == .jar || block != nil) {
                 if let kind = l.live.kind { TVBoxKindBadge(kind: kind) }
             } trailing: {
                 DSSwitchControl(isOn: Binding(get: { repo.enabled(l.uid) }, set: { store.setEnabled(repo.id, l.uid, $0) }), label: "启用 \(l.live.name)")
@@ -411,7 +411,7 @@ private struct TVBoxSiteRow: View {
 
     private var note: String {
         if let block { return "\(block.note) · \(ref.site.api)" }
-        if ref.site.kind == .jar { return "已授权本机运行 · \(ref.site.api)" }
+        if ref.site.kind == .jar { return "本次已授权 · \(ref.site.api)" }
         return ref.site.api
     }
 }

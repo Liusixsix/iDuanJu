@@ -312,7 +312,8 @@ final class TVBoxEngine {
 
     /// Loads a site's spider ahead of use (last-used site at app start).
     func preload(_ uid: String) {
-        guard let ref = site(uid), !ref.site.kind.isCode || ref.repo.trusted else { return }
+        // Startup and history restoration may touch the store before any user action.
+        guard let ref = site(uid), ref.site.kind != .jar, !ref.site.kind.isCode || ref.repo.trusted else { return }
         Task.detached(priority: .utility) { [self] in try? await session(ref).warm() }
     }
 

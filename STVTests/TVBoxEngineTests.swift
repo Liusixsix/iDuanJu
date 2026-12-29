@@ -32,8 +32,8 @@ final class TVBoxEngineTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeEngine() -> TVBoxEngine {
-        let jar = jar, sniffer = sniffer
+    private func makeEngine(jarHost: JarHost? = nil) -> TVBoxEngine {
+        let jar = jarHost ?? self.jar, sniffer = sniffer
         return TVBoxEngine(net, platform: { TVBoxPlatform(js: nil, python: nil, jar: jar, sniffer: sniffer, jsAsset: { _ in nil }, makeHost: { _, _, _ in NoHost() }) },
                            cache: TVBoxCache(tmp.appendingPathComponent("cache")), scripts: tmp.appendingPathComponent("scripts"), epgDir: tmp.appendingPathComponent("epg"), startProxy: { _ in 9978 })
     }
@@ -1017,6 +1017,39 @@ final class TVBoxEngineTests: XCTestCase {
         XCTAssertEqual(engine.knownHome(uid)?.categories.map(\.id), ["2"])
     }
 
+    func testRestoredEpisodeWithV1GrantDoesNotDownloadOrRunJar() async throws {
+        let old = LegacyJarGrantFixture()
+        defer { old.remove() }
+        try old.install()
+        let calls = Counter()
+        let host = LocalJarHost(directory: tmp.appendingPathComponent("jar")) { _ in
+            calls.add()
+            return #"{"result":{}}"#
+        }
+        let local = makeEngine(jarHost: host)
+        defer { local.shutdown() }
+        local.setRepos([RepoRuntime(old.id, "已信任", old.config, trusted: true, allowPrivate: false)], active: old.id)
+        let uid = TVBoxConfig.siteUid(old.id, old.site.key)
+        let restored = HGEpisode(ep: 1, vid: TVBoxId.episode("9", 0, 0), duration: 0, title: "")
+        let message = await failure { _ = try await local.resolve(uid, restored) }
+        XCTAssertTrue(message.contains("允许本机运行 JAR"), message)
+        XCTAssertTrue(TVBoxStub.seen.isEmpty, "History must not fetch the archive")
+        XCTAssertEqual(calls.value, 0)
+    }
+
+    func testPreloadSkipsTrustedJarUntilExplicitHomeRequest() async throws {
+        let sites = try use(#"{"spider":"https://site.example/a.jar","sites":[{"key":"a","name":"甲","type":3,"api":"csp_A"}]}"#, trusted: true)
+        let uid = try XCTUnwrap(sites["a"])
+        engine.preload(uid)
+        // preload schedules a detached utility task for eligible sites.
+        try await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertEqual(engine.status(uid), .idle)
+        XCTAssertEqual(jar.created.value, 0)
+        _ = try await collect(engine.home(uid))
+        XCTAssertEqual(jar.created.value, 1)
+        XCTAssertEqual(engine.status(uid), .ready)
+    }
+
     func testCodeSitesNeedTrustAndALocalRuntime() async throws {
         let text = #"{"spider":"https://j.example/a.jar","sites":[{"key":"a","name":"甲","type":3,"api":"csp_A","ext":"E"},{"key":"p","name":"蟒","type":3,"api":"https://p.example/a.py"},{"key":"s","name":"脚","type":3,"api":"https://p.example/a.js"},{"key":"z","name":"怪","type":9,"api":"?"}]}"#
         let u = try use(text, trusted: false)
@@ -1470,6 +1503,7 @@ private final class SleepySpider: Spider {
 private final class FakeJar: JarHost {
     var available = true
     var supportsParsers: Bool { available }
+    let created = Counter()
     let closed = Counter()
 
     final class Remote: Spider {
@@ -1494,6 +1528,7 @@ private final class FakeJar: JarHost {
     }
 
     func spider(site: TVBoxSite, jar: String, repo: RepoRuntime, http: TVBoxHttp, uid: String, port: @escaping () -> Int) throws -> Spider {
+        created.add()
         guard available else { throw TVBoxError("此版本未包含本机 JAR 引擎") }
         if site.api == "csp_Broken" { throw TVBoxError("与当前版本不兼容") }
         return Remote(site, closed)

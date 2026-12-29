@@ -1,8 +1,8 @@
 import Foundation
 import CryptoKit
 
-/// Deliberately outside the synced stv.* preferences. A previously trusted script
-/// source (or a restored backup of the TVBox config) cannot silently opt into JNI.
+/// Grants are process-local. Neither a saved v1 grant, a restored history item nor
+/// relaunch after a native crash may start Java until the user explicitly opts in.
 enum LocalJarAuthorization {
     private static let lock = NSLock()
 
@@ -10,7 +10,7 @@ enum LocalJarAuthorization {
         Bytes.hex(Array(SHA256.hash(data: Data(value.utf8))))
     }
 
-    private static func key(_ id: String) -> String { "local.jar.v1." + digest(id) }
+    private static var grants: [String: [String: String]] = [:] // protected by lock
 
     private static func fingerprint(_ config: TVBoxConfig) -> String {
         func canonical(_ raw: String) -> String {
@@ -32,7 +32,9 @@ enum LocalJarAuthorization {
     }
 
     static func isAllowed(_ repoID: String, config: TVBoxConfig) -> Bool {
-        let stored = UserDefaults.standard.dictionary(forKey: key(repoID))?["config"] as? String
+        lock.lock()
+        let stored = grants[repoID]?["config"]
+        lock.unlock()
         guard let stored, !stored.isEmpty else { return false }
         return stored == fingerprint(config)
     }
@@ -40,21 +42,16 @@ enum LocalJarAuthorization {
     static func setAllowed(_ allowed: Bool, for repoID: String, config: TVBoxConfig) {
         lock.lock()
         defer { lock.unlock() }
-        if allowed {
-            UserDefaults.standard.set(["config": fingerprint(config)], forKey: key(repoID))
-        } else {
-            UserDefaults.standard.removeObject(forKey: key(repoID))
-        }
+        grants[repoID] = allowed ? ["config": fingerprint(config)] : nil
     }
 
     /// Pin the first verified bytes at each URL for the duration of this grant.
     /// Includes mutable URLs and imports with no checksum in the configuration.
     static func verify(_ repo: RepoRuntime, source: String, file: URL? = nil) throws {
         let signature = fingerprint(repo.config)
-        let pref = key(repo.id)
         lock.lock()
         defer { lock.unlock() }
-        guard repo.trusted, !signature.isEmpty, var grant = UserDefaults.standard.dictionary(forKey: pref) as? [String: String],
+        guard repo.trusted, !signature.isEmpty, var grant = grants[repo.id],
               grant["config"] == signature else { throw TVBoxError("请先信任当前配置并允许本机运行 JAR") }
         guard let file else { return }
         let urlKey = digest(SpiderRef.parse(source).url)
@@ -63,7 +60,7 @@ enum LocalJarAuthorization {
             guard pinned == file.lastPathComponent else { throw TVBoxError("JAR 文件已变更，请核实来源后关闭并重新启用本机 JAR") }
         } else {
             grant[urlKey] = file.lastPathComponent
-            UserDefaults.standard.set(grant, forKey: pref)
+            grants[repo.id] = grant
         }
     }
 }

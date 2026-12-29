@@ -8,14 +8,15 @@ func tvboxErrorText(_ e: Error) -> String { SpiderErrors.text(e).nonEmptyOr("加
 
 /// Why a site cannot run on this device right now.
 enum SiteBlock: Equatable {
-    case unsupported, trust, jarUnavailable, jarAuthorization, python
+    case unsupported, trust, jarUnavailable, jarAuthorization, jarManual, python
 
     var note: String {
         switch self {
         case .unsupported: return "不支持的类型"
         case .trust: return "需要信任配置"
         case .jarUnavailable: return LocalJarHost.unavailableReason
-        case .jarAuthorization: return "需要本机 JAR 授权"
+        case .jarAuthorization: return "本次尚未启用 JAR"
+        case .jarManual: return "需要手动加载本站"
         case .python: return PythonRuntime.missingMessage
         }
     }
@@ -275,9 +276,9 @@ extension View {
     /// Configuration trust permits script sites. Running JARs locally always requires a second decision.
     func tvboxJarDialog(_ repo: Binding<TVBoxRepo?>) -> some View {
         let r = repo.wrappedValue
-        return dsDialog("允许在本机运行 JAR？", isPresented: Binding(get: { repo.wrappedValue != nil }, set: { if !$0 { repo.wrappedValue = nil } }),
-                        message: "「\(r?.name ?? "")」中的 JAR 将在本机以本应用的权限执行，可能读写应用数据或访问网络。请只授权来源可靠的配置。\n\n此授权仅对本机的这份配置生效，可随时在 TVBox 配置中关闭。") {
-            [.cancel("暂不"), .primary("允许本机运行", disabled: { false }) {
+        return dsDialog("本次允许在本机运行 JAR？", isPresented: Binding(get: { repo.wrappedValue != nil }, set: { if !$0 { repo.wrappedValue = nil } }),
+                        message: "「\(r?.name ?? "")」的 JAR 可使用本应用的权限读写数据、访问网络。只授权可靠来源。\n\n如果上次运行 JAR 时应用异常退出，再次使用该引擎可能导致应用再次退出。\n\n授权仅限本次运行，重启应用后需重新开启。") {
+            [.cancel("暂不"), .primary("仅本次允许", disabled: { !LocalJarHost.isAvailable }) {
                 if let r { TVBoxStore.shared.setJarAllowed(r, true) }
             }]
         }
@@ -302,6 +303,6 @@ private func trustMessage(_ r: TVBoxRepo) -> String {
     let what = parts.joined(separator: "、").nonEmptyOr("扩展解析或直播脚本")
     let hasScripts = counts[.js] != nil || counts[.py] != nil || r.config.lives.contains { $0.kind == .js || $0.kind == .py }
     let scripts = hasScripts ? "信任后，JS 或 Python 脚本可在本机运行。" : ""
-    let jar = r.hasJar ? "\n\nJAR 可使用本应用的权限，运行前还需单独授权。仅信任配置不会开启 JAR。" : ""
+    let jar = r.hasJar ? "\n\nJAR 可使用本应用的权限。每次启动应用后都需单独授权，信任配置不会开启 JAR。" : ""
     return "这份配置包含\(what)。\(scripts)请只信任来源可靠的配置。\(jar)\n\n暂不信任仍可使用无需脚本的采集接口和直播列表。"
 }

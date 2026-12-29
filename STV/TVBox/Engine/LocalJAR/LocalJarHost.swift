@@ -10,7 +10,7 @@ final class LocalJarHost: JarHost {
         .appendingPathComponent("tvbox/zero-v2", isDirectory: true))
 
     private static var resources: URL? {
-        guard let root = Bundle.main.resourceURL?.appendingPathComponent("LocalJAR"),
+        guard let root = Bundle.main.resourceURL,
               ["lib/lib/modules", "JavaHost/host.jar", "JavaHost/apple-bindings.jar"].allSatisfy({
                   FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path)
               }) else { return nil }
@@ -107,6 +107,10 @@ final class LocalJarHost: JarHost {
 
     /// Cancellation must have its own lane even when both execution slots are busy.
     func cancel(_ id: String) {
+        #if STV_LOCAL_JAR
+        // A queued request can be cancelled before the first native call.
+        if adapter == nil && !TVAppleRuntimeIsStarted() { return }
+        #endif
         let thread = Thread { [adapter] in
             guard let data = try? JSONSerialization.data(withJSONObject: ["command": "cancel", "request": id]) else { return }
             _ = try? (adapter ?? Self.native)(String(decoding: data, as: UTF8.self))
