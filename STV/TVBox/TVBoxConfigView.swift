@@ -260,6 +260,7 @@ struct TVBoxConfigView: View {
         if repo.hasJar {
             TVBoxJarSection(repo: repo, authorizing: $authorizing).padding(.top, 24)
         }
+        QuarkAccountSection(repoID: repo.id, hasJar: repo.hasJar).id("quark.\(repo.id)")
         tabs(repo).padding(.top, 24).id("tabs")
         if tab == .sites { sites(repo) } else { lives(repo) }
     }
@@ -388,6 +389,75 @@ struct TVBoxConfigView: View {
         return f
     }()
     private static func date(_ ms: Int64) -> String { ms <= 0 ? "未更新" : clock.string(from: Date(timeIntervalSince1970: Double(ms) / 1000)) }
+}
+
+/// Saved logins remain manageable even before this launch's JAR permission is granted.
+private struct QuarkAccountSection: View {
+    let repoID: String
+    let hasJar: Bool
+    @ObservedObject private var accounts = JarQuarkAccounts.shared
+    @State private var pending: String?
+    @State private var removing: String?
+    @State private var failed = false
+    @State private var unavailable = false
+    @State private var entries: [JarQuarkVault.Entry] = []
+
+    var body: some View {
+        content.task(id: accounts.revision) {
+            do {
+                let values = try await accounts.accounts(repoID: repoID)
+                guard !Task.isCancelled else { return }
+                entries = values
+                unavailable = false
+            } catch {
+                if !Task.isCancelled { unavailable = true }
+            }
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        let target = pending
+        if hasJar || !entries.isEmpty {
+            DSSection("夸克登录", footer: "在详情或播放中扫码后，完整的夸克登录凭证会存入本机钥匙串。仅同一订阅中使用同一份 JAR 的站点可复用。JAR 运行授权仅本次有效，重启应用后需重新授权。", separatorInset: 58) {
+                if unavailable {
+                    DSRow("暂时无法读取登录状态", icon: "exclamationmark.circle")
+                } else if entries.isEmpty {
+                    DSRow("本机未保存登录凭证", icon: "person.crop.circle")
+                }
+                ForEach(entries) { entry in
+                    DSRow(title: entry.expired ? "需重新扫码" : "登录凭证已保存", icon: "person.crop.circle", subtitle: "JAR · \(entry.id.prefix(8))") {
+                        if removing == entry.id {
+                            DSSpinner(size: 16)
+                        } else {
+                            Button { pending = entry.id } label: {
+                                MiniButtonLabel(title: "退出登录", tint: DSTone.danger, ground: DSTone.dangerSoft)
+                            }
+                            .buttonStyle(PressScale())
+                            .disabled(removing != nil)
+                            .accessibilityLabel("退出 JAR \(entry.id.prefix(8)) 的夸克登录")
+                        }
+                    }
+                }
+                if failed { DSRow("退出失败，请稍后重试", icon: "exclamationmark.circle") }
+            }
+            .padding(.top, 24)
+            .dsDialog("退出夸克登录？", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+                      message: "将删除本订阅中 JAR \((target ?? "").prefix(8)) 的夸克凭证并重置这份 JAR 的站点会话。其插件设置可能需要重新配置。其他 JAR 保存的凭证会保留。") {
+                [.cancel(), .destructive("退出登录") { if let target { logout(target) } }]
+            }
+        }
+    }
+
+    private func logout(_ jar: String) {
+        guard removing == nil else { return }
+        removing = jar
+        failed = false
+        Task {
+            defer { removing = nil }
+            do { try await accounts.logout(repoID: repoID, jar: jar) }
+            catch { failed = true }
+        }
+    }
 }
 
 /// One site of the active config.

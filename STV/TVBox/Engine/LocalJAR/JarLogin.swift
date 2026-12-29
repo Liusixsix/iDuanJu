@@ -1,6 +1,6 @@
 import Foundation
 
-/// JavaHost owns the browser handshake, polling, and any credentials. Only the
+/// JavaHost owns the browser handshake and polling. Only the
 /// current source's display fields cross into the native login UI.
 struct JarLoginPrompt: Equatable {
     enum Drive: String, Decodable {
@@ -9,22 +9,14 @@ struct JarLoginPrompt: Equatable {
         var host: String { self == .uc ? "su.uc.cn" : "su.quark.cn" }
     }
 
-    /// Never keep the value of an account field in the native UI or Swift caches.
-    private struct Present: Decodable {
-        let nonempty: Bool
-        init(from decoder: Decoder) throws {
-            nonempty = !(try decoder.singleValueContainer().decode(String.self)).isEmpty
-        }
-    }
-
     private struct Record: Decodable {
         let drive: String
         let time: Int64
         let signedIn: Bool?
         let seconds: Int?
         let content: String?
-        let quarkCookie: Present?
-        let quarkServiceTicket: Present?
+        let quarkCookie: String?
+        let quarkServiceTicket: String?
     }
 
     let drive: Drive
@@ -44,6 +36,11 @@ struct JarLoginPrompt: Equatable {
     }
 
     static func decode(_ data: Data, since: Date, now: Date) -> Update? {
+        var ignored: JarQuarkLogin?
+        return decode(data, since: since, now: now, login: &ignored)
+    }
+
+    fileprivate static func decode(_ data: Data, since: Date, now: Date, login: inout JarQuarkLogin?) -> Update? {
         guard data.count <= 128 * 1024,
               let record = try? JSONDecoder().decode(Record.self, from: data) else { return nil }
         let issued = Date(timeIntervalSince1970: Double(record.time) / 1000)
@@ -51,8 +48,9 @@ struct JarLoginPrompt: Equatable {
         if record.signedIn == true {
             guard let drive = Drive(rawValue: record.drive) else { return nil }
             // JavaHost signals a confirmed scan before account/mobileinfo finishes.
-            if drive == .quark, record.quarkCookie?.nonempty != true || record.quarkServiceTicket?.nonempty != true {
-                return .confirmed
+            if drive == .quark {
+                login = JarQuarkLogin(record.quarkCookie, record.quarkServiceTicket)
+                if login == nil { return .confirmed }
             }
             return .complete(drive)
         }
@@ -89,12 +87,13 @@ struct JarLoginPrompt: Equatable {
 /// One watch per live player request. There is no global directory scan and no
 /// replay after restart. The file is atomically replaced by the embedded host.
 final class JarLoginWatch {
-    enum Event: Equatable { case code(JarLoginPrompt), quarkConfirmed, quarkReady, signedIn, ended }
+    enum Event: Equatable { case code(JarLoginPrompt), quarkConfirmed, quarkReady, quarkSaved, quarkUnsaved, signedIn, ended }
     typealias Observer = (Event) -> Void
     private let folder: Int32
     private let filename = "login-prompt.json"
     private let since: Date
     private let detail: Bool
+    private let save: ((JarQuarkLogin) throws -> Void)?
     private let observe: Observer
     private let cancel: (String) -> Void
     private let lock = NSLock()
@@ -104,12 +103,15 @@ final class JarLoginWatch {
     private var closed = false
     private var confirmed = false
     private var authenticated = false
+    private(set) var saved = false // read after requestFinished joins the last poll
     private var failure: String?
 
-    init(folder: URL, since: Date = Date(), detail: Bool = false, observe: @escaping Observer, cancel: @escaping (String) -> Void) {
+    init(folder: URL, since: Date = Date(), detail: Bool = false,
+         save: ((JarQuarkLogin) throws -> Void)? = nil, observe: @escaping Observer, cancel: @escaping (String) -> Void) {
         self.folder = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         self.since = since
         self.detail = detail
+        self.save = save
         self.observe = observe
         self.cancel = cancel
     }
@@ -149,10 +151,13 @@ final class JarLoginWatch {
     }
 
     func poll(now: Date = Date(), final: Bool = false) {
-        let update = read(removeCompleted: final).flatMap { JarLoginPrompt.decode($0, since: since, now: now) }
+        var login: JarQuarkLogin?
+        let update = read(removeCompleted: final).flatMap {
+            JarLoginPrompt.decode($0, since: since, now: now, login: &login)
+        }
         lock.lock()
         guard !closed, !authenticated else { lock.unlock(); return }
-        if let receipt = update?.receipt, receipt == last?.drive {
+        if let receipt = update?.receipt, receipt == last?.drive, let deadline = until, now <= deadline {
             // A confirmation is not a completed login. Continue reading the same
             // request, bounded even if the host only repeats the first message.
             if !confirmed { until = now.addingTimeInterval(20) }
@@ -162,7 +167,17 @@ final class JarLoginWatch {
             } else {
                 authenticated = true
                 last = nil
-                observe(receipt == .quark ? .quarkReady : .signedIn)
+                if let login, let save, receipt == .quark {
+                    do {
+                        try save(login)
+                        saved = true
+                        observe(.quarkSaved)
+                    } catch {
+                        observe(.quarkUnsaved)
+                    }
+                } else {
+                    observe(receipt == .quark ? .quarkReady : .signedIn)
+                }
             }
             lock.unlock()
             return

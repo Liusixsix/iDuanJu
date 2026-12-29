@@ -36,6 +36,9 @@ final class LocalJarSpider: Spider {
     private var current: String?
     private var login: JarLoginWatch?
     private var preparedActivity = false
+    private var scope: JarQuarkVault.Scope?
+    private var bound: JarQuarkVault.Version?
+    private var originalSession = ""
 
     var loginWaitMs: Int {
         lock.lock()
@@ -66,19 +69,28 @@ final class LocalJarSpider: Spider {
         let jar = try host.archive.resolve(source, http: http, tag: tag, timeoutMs: LocalJarOperation.downloadMs)
         file = jar
         try check()
-        let runtime = LocalJarAuthorization.digest(repo.id + ":" + jar.lastPathComponent)
-        let session = LocalJarAuthorization.digest([runtime, uid, site.api, ext].map { "\($0.utf8.count):\($0)" }.joined())
+        let scope = JarQuarkVault.Scope(repoID: repo.id, jar: jar.deletingPathExtension().lastPathComponent)
+        self.scope = scope
+        let version = host.vault.version(scope)
+        bound = version
+        let runtime = version.profile.isEmpty ? scope.runtime : LocalJarAuthorization.digest(scope.runtime + version.profile)
+        originalSession = LocalJarAuthorization.digest([runtime, uid, site.api, ext].map { "\($0.utf8.count):\($0)" }.joined())
         let runtimeDir = host.directory.appendingPathComponent("runtimes/" + runtime)
-        let siteDir = host.directory.appendingPathComponent("sites/" + session)
-        let conversion = JarConversionCache(runtime: runtimeDir)
+        let siteDir = host.directory.appendingPathComponent("sites/" + originalSession)
+        let conversion = JarConversionCache(runtime: host.directory.appendingPathComponent("runtimes/" + scope.runtime))
         for dir in [runtimeDir, siteDir, conversion.directory] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
-        base = ["runtime": runtime, "runtimeCache": runtimeDir.path, "jar": jar.path, "session": session,
-                "conversionCache": conversion.directory.path, "cache": siteDir.path, "key": site.key, "api": site.api, "ext": ext]
+        base = ["runtime": runtime, "runtimeCache": runtimeDir.path, "jar": jar.path,
+                "session": sessionID(version), "conversionCache": conversion.directory.path, "cache": siteDir.path,
+                "key": site.key, "api": site.api, "ext": ext]
         _ = try call(["_warm": true], seconds: LocalJarOperation.initialize.seconds(site))
         conversion.schedule(host: host, jar: jar, api: site.api, source: source, config: repo.config) { [weak self] in
             guard let self else { throw CancellationError() }
             try self.check()
         }
+    }
+
+    private func sessionID(_ version: JarQuarkVault.Version) -> String {
+        version.revision == 0 ? originalSession : LocalJarAuthorization.digest(originalSession + ":\(version.revision)")
     }
 
     private func check() throws {
@@ -89,8 +101,20 @@ final class LocalJarSpider: Spider {
         try authorization.check(file: file)
     }
 
-    private func call(_ params: [String: Any], seconds: Int? = nil, episode: JarQuark.Episode? = nil) throws -> String {
-        guard file != nil else { throw TVBoxError("JAR 尚未初始化") }
+    private func call(_ params: [String: Any], seconds: Int? = nil, episode: JarQuark.Episode? = nil,
+                      continuation: Bool = false) throws -> String {
+        guard let scope else { throw TVBoxError("JAR 尚未初始化") }
+        try check()
+        let vault = host.vault
+        let version = vault.version(scope)
+        guard bound?.profile == version.profile else { throw CancellationError() }
+        // JavaHost imports accounts when a source opens. Refresh a previously
+        // opened sibling without restarting the VM or reconverting the JAR.
+        if !continuation, version != bound {
+            base["session"] = sessionID(version)
+            preparedActivity = false
+            bound = version
+        }
         let id = UUID().uuidString
         var input = base
         input["params"] = params
@@ -101,12 +125,22 @@ final class LocalJarSpider: Spider {
         let start = ProcessInfo.processInfo.systemUptime
         let stage: JarTiming.Stage? = isDetail ? .details : params["play"] != nil ? .playback : params["_warm"] != nil ? .initialize : nil
         var success = false
+        var response: String?
         defer { if let stage { JarTiming.record(stage, since: start, success: success) } }
         if (params["play"] != nil || isDetail), let folder = base["cache"] as? String {
             let repoID = repo.id
-            watch = JarLoginWatch(folder: URL(fileURLWithPath: folder), detail: isDetail, observe: { [weak self] event in
+            watch = JarLoginWatch(folder: URL(fileURLWithPath: folder), detail: isDetail, save: { [weak self] account in
+                guard let self else { throw CancellationError() }
+                try self.check()
+                try vault.save(account, for: scope, expected: version)
+                JarQuarkAccounts.changed()
+            }, observe: { [weak self] event in
+                if case .code(let prompt) = event, prompt.drive == .quark {
+                    vault.challenge(scope, expected: version)
+                    JarQuarkAccounts.changed()
+                }
                 if event == .quarkConfirmed { JarTiming.record(.login, since: start) }
-                if event == .quarkReady {
+                if event == .quarkReady || event == .quarkSaved || event == .quarkUnsaved {
                     JarTiming.record(.accountReady, since: start)
                     JarQuarkSession.invalidate(repoID)
                 }
@@ -127,12 +161,28 @@ final class LocalJarSpider: Spider {
         defer {
             lock.lock(); current = nil; login = nil; lock.unlock()
             watch?.requestFinished()
+            // Reuse the authenticated source only if it also returned content.
+            // Otherwise the next request must open a source with the new record.
+            if watch?.saved == true, let response, let result = LenientJson.objectOrNull(response) {
+                let usable = isDetail ? result.optJSONArray("list")?.isEmpty == false : !PlayerResult.fromJSON(result).urls.isEmpty
+                if usable { bound = JarQuarkVault.Version(profile: version.profile, revision: version.revision + 1) }
+            }
         }
         watch?.start()
         do {
-            let value = try host.request(input, check: check)
+            func invoke(_ path: String?) throws -> String {
+                input["cloudAccounts"] = path
+                return try host.request(input) {
+                    try self.check()
+                    guard vault.version(scope).profile == version.profile else { throw CancellationError() }
+                }
+            }
+            // Existing proxy handles and open settings windows belong to their
+            // original native session. Never re-import an account per video segment.
+            let value = try continuation ? invoke(nil) : vault.withAccount(scope, version: version, invoke)
             if let reason = watch?.reason { throw TVBoxError(reason) }
             success = true
+            response = value
             return value
         } catch {
             if let reason = watch?.reason { throw TVBoxError(reason) }
@@ -155,7 +205,7 @@ final class LocalJarSpider: Spider {
     func window(_ event: [String: Any]) throws -> String {
         let kind = event["kind"] as? String
         defer { if kind == "item" || kind == "click" { JarQuarkSession.invalidate(repo.id) } }
-        return try call(["spiderUI": event], seconds: 6)
+        return try call(["spiderUI": event], seconds: 6, continuation: true)
     }
 
     /// An inner plugin error or a missing list must not become a cached empty page.
@@ -205,9 +255,9 @@ final class LocalJarSpider: Spider {
     func play(flag: String, id: String, detail: String, episodeIndex: Int? = nil) throws -> String {
         // A read-only state poll asks JavaHost to create its emulated Activity.
         // No arbitrary action, link or click is dispatched on the user's behalf.
-        if !preparedActivity, host === LocalJarHost.shared {
+        if host === LocalJarHost.shared, let scope, !preparedActivity || bound != host.vault.version(scope) {
+            _ = try? call(["spiderUI": ["kind": "poll"]], seconds: 6)
             preparedActivity = true
-            _ = try? window(["kind": "poll"])
             try check()
         }
         let episode = episodeIndex.map { JarQuark.Episode(site: uid, detail: detail, index: $0) }
@@ -234,7 +284,7 @@ final class LocalJarSpider: Spider {
     }
 
     func proxyLocal(_ params: [String: String]) throws -> ProxyReply? {
-        let answer = try call(JarProxy.request(params), seconds: 30)
+        let answer = try call(JarProxy.request(params), seconds: 30, continuation: true)
         return try JarProxy.reply(answer, port: port(), siteKey: uid)
     }
 

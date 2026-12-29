@@ -1,7 +1,7 @@
 import Foundation
 
-/// Invalidation tokens only. No cookies, account IDs or login grants are copied
-/// between spiders. Both the TVBox cache and the app's outer catalog must refresh.
+/// Invalidation tokens only. The vault handles account state separately.
+/// Both the TVBox cache and the app's outer catalog must refresh.
 enum JarQuarkSession {
     private static let lock = NSLock()
     private static var revisions = [String: UInt64]()

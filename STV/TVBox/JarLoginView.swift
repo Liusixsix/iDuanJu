@@ -56,12 +56,16 @@ final class JarLoginPresenter {
             overlay.windowLevel = .normal + 1
             overlay.isHidden = false
             window = overlay
-        case .quarkConfirmed, .quarkReady:
+        case .quarkConfirmed, .quarkReady, .quarkSaved, .quarkUnsaved:
             guard request == id || confirming == id else { return }
             dismiss(id)
             confirming = event == .quarkConfirmed ? id : nil
-            let text = event == .quarkConfirmed ? "夸克已扫码，正在确认账号…" : "站点已收到夸克登录信息"
-            showNotice(text)
+            switch event {
+            case .quarkConfirmed: showNotice("夸克已扫码，正在确认账号…")
+            case .quarkSaved: showNotice("夸克登录已保存，同订阅同一 JAR 可复用")
+            case .quarkUnsaved: showNotice("站点已收到登录信息，本机未能保存")
+            default: showNotice("站点已收到夸克登录信息")
+            }
         case .ended:
             if confirming == id {
                 confirming = nil
@@ -163,6 +167,10 @@ private struct JarLoginView: View {
             Text("\(prompt.drive.title)扫码登录").font(.headline)
             Text("「\(String(site.prefix(44)))」的这条线路需要登录。请核对官方客户端显示的授权信息，扫码后站点可使用你的网盘账号。")
                 .font(.footnote).foregroundStyle(.secondary)
+            if prompt.drive == .quark {
+                Text("登录凭证将存入本机钥匙串，供此订阅中使用相同 JAR 的站点复用。可在 TVBox 配置中退出。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             Group {
                 if active, let qr = Self.qr(prompt.url) {
                     Image(decorative: qr, scale: 1).interpolation(.none).resizable()

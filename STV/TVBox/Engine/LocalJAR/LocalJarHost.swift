@@ -55,6 +55,7 @@ final class LocalJarHost: JarHost {
         #endif
     }
 
+    let vault: JarQuarkVault
     let archive: JarArchive
     let directory: URL
     private let adapter: Invoke?
@@ -62,9 +63,12 @@ final class LocalJarHost: JarHost {
     // for blocking proxy calls and native work that outlives a cancelled task.
     private static let concurrency = 2
     let operations = JarRequestGate(LocalJarHost.concurrency)
+    // A batch of searches / probes must never occupy both native slots.
+    let background = AsyncGate(LocalJarHost.concurrency - 1)
     private let slots = DispatchSemaphore(value: LocalJarHost.concurrency)
 
-    init(directory: URL, invoke: Invoke? = nil) {
+    init(directory: URL, vault: JarQuarkVault = .shared, invoke: Invoke? = nil) {
+        self.vault = vault
         self.directory = directory
         archive = JarArchive(directory: directory.appendingPathComponent("archives"))
         adapter = invoke
@@ -114,7 +118,7 @@ final class LocalJarHost: JarHost {
         }
         // Do not display plugin URLs or credentials in a player error.
         let hint = message.isEmpty ? code : message
-        if reason.contains("://") || reason.contains("token") || reason.contains("cookie") || reason.contains("password") {
+        if reason.contains("://") || reason.contains("token") || reason.contains("cookie") || reason.contains("ticket") || reason.contains("password") {
             return TVBoxError("站点解析失败，请切换线路")
         }
         return TVBoxError("本机 JAR 运行失败，" + String(hint.prefix(180)))

@@ -455,6 +455,8 @@ final class TVBoxStore: ObservableObject {
         }
         pushEngine()
         Self.disk.async {
+            JarQuarkVault.shared.forget(id)
+            JarQuarkAccounts.changed()
             try? FileManager.default.removeItem(at: Self.repoFile(id))
             if gone.record.url.hasPrefix("clan://"), let f = Self.net.localFile(gone.record.url) { try? FileManager.default.removeItem(at: f) }
             gone.sites.forEach { Self.engine.clearCache($0.uid) }

@@ -120,6 +120,7 @@ final class TVBoxEngine {
     private var aliases: [String: String] = [:]
     private var sessions: [String: SpiderSession] = [:]
     private var jarDetails: [String: JarDetailRequests] = [:]
+    private var jarPlayback: [String: JarPlaybackRequests] = [:]
     private var scopes: [String: (repo: RepoRuntime, http: TVBoxNet.Scope)] = [:]
     private var liveMemory: [String: (text: String, data: LiveData, used: Date)] = [:]
     private var liveRefreshes = Set<String>()
@@ -188,8 +189,10 @@ final class TVBoxEngine {
     private struct Removed {
         var sessions: [SpiderSession] = []
         var details: [JarDetailRequests] = []
+        var playback: [JarPlaybackRequests] = []
 
         func close() {
+            playback.forEach { $0.invalidate() }
             details.forEach { $0.invalidate() }
             sessions.forEach { $0.close() }
         }
@@ -199,8 +202,10 @@ final class TVBoxEngine {
     private func drop(_ match: (String) -> Bool) -> Removed {
         let keys = sessions.keys.filter { match($0.substringBefore("/")) }
         let owners = jarDetails.keys.filter(match)
+        let playing = jarPlayback.keys.filter(match)
         return Removed(sessions: keys.compactMap { sessions.removeValue(forKey: $0) },
-                       details: owners.compactMap { jarDetails.removeValue(forKey: $0) })
+                       details: owners.compactMap { jarDetails.removeValue(forKey: $0) },
+                       playback: playing.compactMap { jarPlayback.removeValue(forKey: $0) })
     }
 
     func site(_ uid: String) -> SiteRef? { locked { sites[uid] ?? aliases[uid].flatMap { sites[$0] } } }
@@ -319,20 +324,25 @@ final class TVBoxEngine {
     }
 
     private func call<T>(_ ref: SiteRef, _ what: String, jar: LocalJarOperation = .request, interactive: Bool = true,
+                         retryStopped: Bool = true,
                          _ block: @escaping (Spider) throws -> T) async throws -> T {
         func invoke(_ ms: Int) async throws -> T {
             do { return try await session(ref).call(ms, what, block) }
-            catch is SpiderStopped { return try await session(ref).call(ms, what, block) }
+            catch is SpiderStopped where retryStopped { return try await session(ref).call(ms, what, block) }
         }
         guard ref.site.kind == .jar, let host = platform.jar as? LocalJarHost else {
             return try await invoke(ref.site.timeoutMs)
         }
         let queued = ProcessInfo.processInfo.systemUptime
-        return try await host.operations.run(interactive: jar == .request && interactive) {
-            if interactive, jar == .request { JarTiming.record(.requestSlot, since: queued) }
-            try Task.checkCancellation()
-            return try await invoke(jar.watchdogMs(ref.site))
+        func run() async throws -> T {
+            try await host.operations.run(interactive: jar == .request && interactive) {
+                if interactive, jar == .request { JarTiming.record(.requestSlot, since: queued) }
+                try Task.checkCancellation()
+                return try await invoke(jar.watchdogMs(ref.site))
+            }
         }
+        if !interactive { return try await host.background.run { try await run() } }
+        return try await run()
     }
 
     /// Loads a site's spider ahead of use (last-used site at app start).
@@ -547,16 +557,51 @@ final class TVBoxEngine {
 
     private func play(_ ref: SiteRef, _ vid: String, _ flag: String, _ id: String) async throws -> HGResolvedVideo {
         if let p = TVBoxUrl.p2p(id) { throw TVBoxError("\(p) 链接需要 P2P 内核，暂不支持") }
+        guard ref.site.kind == .jar, platform.jar is LocalJarHost else {
+            return try await resolvePlayback(ref, vid, flag, id, revision: nil)
+        }
+        try Task.checkCancellation()
+        let repoID = ref.repo.id
+        let revision = JarQuarkSession.revision(for: repoID)
+        let access = LocalJarAuthorization.Verifier(ref.repo, source: ref.repo.config.jarOf(ref.site))
+        try access.check()
+        let group = try locked { () throws -> JarPlaybackRequests in
+            guard let current = sites[ref.uid], current.repo.id == repoID, current.repo.sameAs(ref.repo),
+                  current.repo.parse == ref.repo.parse, current.site == ref.site else { throw CancellationError() }
+            if let existing = jarPlayback[repoID] { return existing }
+            let new = JarPlaybackRequests()
+            jarPlayback[repoID] = new
+            return new
+        }
+        let key = JarPlaybackRequests.Key(site: ref.uid, revision: revision, parser: ref.repo.parse,
+                                          vid: vid, flag: flag, id: id)
+        let resolved = try await group.load(key) { [self] in
+            try access.check()
+            guard JarQuarkSession.revision(for: repoID) == revision else { throw CancellationError() }
+            return try await resolvePlayback(ref, vid, flag, id, revision: revision)
+        }
+        // A scan in this very call can change the login revision. Let it finish,
+        // but never return a result from a removed, restarted or revoked source.
+        try access.check()
+        guard locked({ jarPlayback[repoID] === group }) else { throw CancellationError() }
+        return resolved
+    }
+
+    private func resolvePlayback(_ ref: SiteRef, _ vid: String, _ flag: String, _ id: String,
+                                 revision: UInt64?) async throws -> HGResolvedVideo {
         let config = ref.repo.config
-        let text = try await call(ref, "播放") { spider in
+        // A JAR may present an authorization prompt. Never replay it automatically.
+        let text = try await call(ref, "播放", retryStopped: revision == nil) { spider in
             if let local = spider as? LocalJarSpider, let episode = TVBoxId.parseEpisode(vid) {
+                // This call may have waited in the native queue through a login change.
+                if let revision, JarQuarkSession.revision(for: ref.repo.id) != revision { throw CancellationError() }
                 return try local.play(flag: flag, id: id, detail: episode.id, episodeIndex: episode.index)
             }
             return try spider.playerContent(flag: flag, id: id, vipFlags: config.flags)
         }
         if text.trimmed.isEmpty { throw ProviderError.upstream("站点没有返回播放信息") }
         let r = try PlayerResult.parse(text)
-        let localJar = ref.site.kind == .jar && platform.jar is LocalJarHost
+        let localJar = revision != nil
         let streamStart = ProcessInfo.processInfo.systemUptime
         var built = false
         defer { if localJar { JarTiming.record(.stream, since: streamStart, success: built) } }
@@ -659,7 +704,7 @@ final class TVBoxEngine {
         let ref = try need(uid)
         let filter = !ref.site.kind.isCode
         let t = DispatchTime.now().uptimeNanoseconds
-        let text = try await call(ref, "测速", jar: .browse) { try $0.homeContent(filter: filter && ref.site.filterable) }
+        let text = try await call(ref, "测速", jar: .browse, interactive: false) { try $0.homeContent(filter: filter && ref.site.filterable) }
         let root = try VodMapper.root(text, "测速")
         if ref.site.kind == .jar, root.optJSONArray("class")?.isEmpty != false, root.optJSONArray("list")?.isEmpty != false {
             throw TVBoxError("本站没有返回分类或推荐内容")

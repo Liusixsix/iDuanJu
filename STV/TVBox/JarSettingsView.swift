@@ -378,6 +378,8 @@ struct JarSettingsView: View {
                     if let status = panel.login {
                         Text(status.rawValue).font(.headline)
                             .accessibilityIdentifier("tvbox.jar.login.status")
+                        Text("此处登录由站点管理。如需在同一订阅和 JAR 内复用，请在详情或播放夸克线路时扫码，以 TVBox 配置中的保存状态为准。")
+                            .font(.footnote).foregroundStyle(STVTheme.secondary)
                     } else if !panel.page.notice.isEmpty {
                         Text(verbatim: panel.page.notice).foregroundStyle(STVTheme.secondary)
                     }
