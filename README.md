@@ -1,75 +1,59 @@
-# i短剧 (iDuanJu)
+# i短剧 · TVBox 与苹果 CMS 定制版
 
-> **iOS / iPadOS 分支 `keep-tvbox`** 基于上游 1.0.38，保留 1.0.33 的 TVBox 和苹果 CMS，兼容新版直播插件、底栏排序和合集分页。在「我的 → 片源管理」中可分别开启两个入口。Android 和桌面端沿用上游版本。
+这是 [iDuanJu](https://github.com/my-name-is-alan/iDuanJu) 的个人维护分支。`keep-tvbox` 在 iPhone 和 iPad 上保留 **TVBox** 和 **苹果 CMS 采集站**，支持在真机上直接运行部分 JAR 点播站点，无需安卓设备桥接。
 
-> **本项目完全免费、开源，禁止任何形式的付费分发 / 售卖。**
-> 本项目以 **GPL-3.0** 协议发布：任何使用、修改、衍生本项目代码的作品，都必须同样以 GPL-3.0 开源并公开完整源代码。
-> 如果你是花钱买到本 App 或本代码的，你被骗了，请举报卖家。
+当前基于官方 **1.0.39（40）**，对应上游提交 [`cb0aac8`](https://github.com/my-name-is-alan/iDuanJu/commit/cb0aac818b923a68aaa95d6eb518ac7d0837fc36)。其他功能尽量沿用上游实现，Android 和桌面端没有额外定制。
 
-如果 i短剧 对你有帮助，欢迎通过 [爱发电](https://ifdian.net/a/fbz99) 支持我继续开发和维护。赞助完全自愿，不影响任何功能的使用。
+## 与官方 iOS 版的差异
 
-## 这是什么
+以下对比以该版本的 [iOS 源码](https://github.com/my-name-is-alan/iDuanJu/tree/cb0aac818b923a68aaa95d6eb518ac7d0837fc36/STV) 为准。
 
-**i短剧** 是一款面向 **iOS / iPadOS（16.0+）**、**Android（8.0+ / 平板）** 与 **PC 桌面端（macOS / Windows，Rust + Flutter）** 的跨端**播放与阅读框架**。
+| 功能 | 官方 iOS 1.0.39 | 定制版 `keep-tvbox` |
+| --- | --- | --- |
+| TVBox | 无独立 TVBox 入口 | 支持单仓、多仓、点播、分类筛选、跨站搜索和 M3U / TXT 直播 |
+| 苹果 CMS | 无内置采集站管理入口 | 支持 JSON / XML 接口，可在首页和搜索中使用，按站配置网络参数、测速及检测媒体地址 |
+| 本机 JAR | 无本机 JAR 引擎 | 内置 Gnoix 使用的 OpenJDK Zero 与 JavaHost，支持部分 `type: 3`、`api` 以 `csp_` 开头的点播站点 |
+| 备份与恢复 | 不提供这两个模块的配置管理 | 保留 TVBox 配置、苹果 CMS 站点及对应收藏和观看历史，兼容上游的备份和同步流程 |
+| 系统要求 | iOS / iPadOS 16 起 | 默认带 JAR 的真机版要求 17 或更高版本，关闭 JAR 后可构建适用于 16 的版本 |
 
-> [!IMPORTANT]
-> **App 本身只是一个空壳，不内置任何片源、书源、漫画源或频道，也不附带任何插件。**
-> 首次打开只有「首页」「我的」两个页面；只有当你自行导入对应的插件、订阅或配置后，相应的板块和功能才会出现。
+## 开启与导入
 
-| 你导入的内容 | 出现的功能 |
-| --- | --- |
-| 视频 / 短剧插件（`.idjplugin`）、苹果 CMS 采集站 | 首页对应站点板块、搜索来源、详情页与播放器 |
-| 漫画插件（`.idjplugin`） | 首页「漫画」板块、条漫阅读 |
-| TVBox 配置（单仓 / 多仓） | 底栏「TVBox」页（点播 + 直播） |
-| 本地 `TXT` / `EPUB`、阅读（Legado）书源 | 首页「小说」板块、听书与视频书 |
-| Telegram 公开频道 | 首页「频道」板块 |
+两个入口**默认关闭**。先打开 **我的 → 片源管理**，按需开启。应用不内置片源或订阅。
 
-## 核心能力
+- 开启 **底部导航显示「TVBox」**。在底栏或 iPad 侧栏打开 **TVBox**，点右上角齿轮进入「TVBox 配置」。输入网址后点「导入」，也可以选「粘贴内容」「本地文件」或「手动加站」。
+- 开启 **启用苹果 CMS 采集站**。在 **我的 → 插件 → ＋ → 添加苹果 CMS 采集站** 中填写接口地址。默认使用 HTTPS，可为单个站点设置 HTTP、局域网访问、请求头和超时。
 
-- **插件系统（idj1）**
-  - 单文件 JS 插件，运行在 QuickJS 沙箱中：只能访问 manifest 声明的域名，禁止内网 / IP 直连，脚本安装时固定 SHA-256，可选 Ed25519 作者签名。
-  - 支持 `video` / `shortdrama` / `comic` / `live` 四类插件，支持订阅列表、手动粘贴、链接导入与 M3U 频道列表转换。
-  - 插件规范见 [`docs/plugins/SPEC_ZH.md`](docs/plugins/SPEC_ZH.md)。
-- **TVBox 配置**：CMS、T4、JS（drpy / CatVod）、Python、JAR 站点，解析、嗅探、弹幕、字幕、直播与 EPG / 回看；点播与直播共用统一的详情页和播放器。JAR 在 Android 本机运行，iOS 通过局域网桥接已配对的 Android 设备（详见 [`docs/unified-player-tvbox.md`](docs/unified-player-tvbox.md)）。
-- **小说与有声阅读**：本地 `TXT` / `EPUB` 导入与阅读书源规则，仿真 / 平滑翻页、滚动阅读、字体与主题切换、离线缓存、听书朗读与视频书播放。
-- **漫画阅读**：条漫沉浸阅读、横向翻页、章节连续加载、阅读进度与收藏。
-- **精细化播放体验**
-  - **手势与交互**：单击显隐控制栏、双击快进 / 快退、长按临时倍速、左右侧滑动调节亮度与音量、双指捏合切换适应 / 铺满。
-  - **实用工具**：系统画中画（PiP）、自动连播、倍速与画面比例记忆、定时关闭、弹幕样式调节、音轨与字幕切换、收藏与断点续播。
-  - **GPU 画质增强**：实时锐化（关闭 / 标准 / 强效）。
-- **多设备与外观适配**：原生适配 iPhone / iPad 与 Android 手机 / 平板（大屏双栏、横屏侧边选集抽屉），深色 / 浅色自适应。
+## 本机 JAR 与夸克登录
 
-## 播放内核
+1. 在 **TVBox 配置** 中确认来源可信，开启「信任这个配置」和「本次允许此配置运行 JAR」。
+2. 选中站点或点「加载本站」。首次使用可能需要下载、转换和初始化。相同订阅下的同一份 JAR 可复用转换缓存，空闲时会分批准备相邻站点需要的类。详情和播放优先于仍在排队的列表刷新。
+3. 使用支持的夸克线路时，在详情或播放中完成扫码。可在 **TVBox 配置 → 夸克登录** 查看保存状态或退出。站点返回完整凭证后，应用才会将其存入本机钥匙串，供同一订阅、同一份 JAR 的站点复用。
 
-- **iOS / iPadOS（16.0+）**：按片源格式自动选择 **AVPlayer**（HLS、MP4 等）或 **MPVKit**（LGPL，`libmpv` + `FFmpeg` + `libdovi` + `libplacebo` + `libass`；FLV、MKV、TS、RTMP 等），失败时自动切换内核，也可在设置中固定；支持 VideoToolbox 硬解、Dolby Vision / HDR10 / HLG、DTS / TrueHD / AC3 / E-AC3 与 ASS 字幕。
-- **Android（8.0+）**：**Media3 ExoPlayer** + FFmpeg 音频扩展解码器 + OpenGL ES CAS 实时锐化着色器。
-- **PC 桌面端（macOS / Windows）**：Rust 本地沙箱核心（`idj_core`）+ Flutter 桌面端 + `libmpv` 硬解（macOS 独立置顶双窗口支持原生 `AVPlayer` + 非抢焦游戏超置顶），精简无小说模块。
-- 第三方开源组件许可全文见 App 内「开源许可」及 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+**重启应用后需要重新授权 JAR。**如果已保存的夸克凭证仍有效且站点支持复用，就无需重新扫码。站点自带设置页的登录提示不代表应用已保存凭证。
 
-## 下载
+> [!WARNING]
+> JAR 与应用在同一进程中运行，可以联网和读写应用数据。只授权你信任的配置。依赖安卓专用组件的站点可能无法工作，当前不支持 JAR 直播或独立的 `jsonExt` / `jsonExtMix` 解析。
 
-请前往 [Releases 页面](https://github.com/my-name-is-alan/iDuanJu/releases) 下载对应平台的安装包（**在 Assets 中选择，不要下载 Source code**）：
+## 获取与构建
 
-- **iOS**：未签名 `.ipa`（最低 iOS 16，需巨魔 TrollStore 或自签工具侧载）。
-- **Android**：已签名 `.apk`（位于对应版本的 `*-android` Release，支持应用内检查更新与覆盖安装）。
-- **macOS (Apple Silicon)**：`.dmg` 镜像，拖入「应用程序」即可；首次运行如遇未公证提示，在终端执行一次 `xattr -cr /Applications/i短剧.app`。
-- **Windows (x64)**：绿色便携 `.zip`，解压后直接双击 `iduanju_desktop.exe` 运行。
+[官方 Releases](https://github.com/my-name-is-alan/iDuanJu/releases) 提供上游安装包。要使用这里的定制功能，请从 `keep-tvbox` 构建并自行签名。本仓库不提供个人签名 IPA、证书或登录凭证。
 
-安装后请在「我的 → 插件 / TVBox 配置 / 小说 / Telegram 频道」中导入你自己的内容。**本仓库与 Releases 均不提供任何插件或源。**
+在装有 Xcode 和 XcodeGen 的 Mac 上执行以下命令。工程打开后，在 Xcode 中选择 `STV` 和自己的签名团队。
 
-## 交流群
+```sh
+git clone --branch keep-tvbox https://github.com/Liusixsix/iDuanJu.git
+cd iDuanJu
+xcodegen generate
+open STV.xcodeproj
+```
 
-使用问题、反馈与新版本通知：[Telegram 交流群](https://t.me/iduanjuapp)
+默认真机构建会下载并校验固定版本的 JAR 运行时。模拟器不包含本机 JAR 引擎。真机构建如需关闭引擎，可向 `xcodebuild` 传入 `IDJ_JAR=NO`。
 
-## 免责声明
+- [本机 JAR 构建、授权与兼容性说明](Packages/LocalJAR/README.md)
+- [TVBox Python 运行时](Packages/PythonHost/README.md)
 
-- 本项目是一个通用的播放与阅读框架，仅供个人学习与技术研究使用，**不内置、不提供、不存储、不分发**任何视频、音频、图片、小说、漫画内容，也不提供任何插件、片源或书源。
-- 通过插件、订阅或配置导入的一切内容均由使用者自行选择和负责，与本项目及作者无关。
-- 所有内容版权归原站点和权利人所有。使用时请遵守相关服务条款及你所在地的法律法规，由此产生的一切后果由使用者自行承担。
-- 如有权利人认为项目存在侵权问题，请提 Issue 联系处理。
+## 许可与致谢
 
-## 许可证
+感谢 [iDuanJu 原作者及贡献者](https://github.com/my-name-is-alan/iDuanJu) 和 [Gnoix TVBox Runtime](https://github.com/oilycn/Gnoix-TvboxRuntimePlugin)。本分支沿用 [GPL-3.0](LICENSE)，第三方组件见 [许可清单](THIRD_PARTY_NOTICES.md) 和 [本机 JAR 声明](Packages/LocalJAR/NOTICE)。
 
-[GPL-3.0](LICENSE)。第三方组件及其许可见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
-
-**禁止付费分发**：本项目是免费软件，作者不授权任何人以收费方式出售、分发本 App 或其代码。任何衍生作品都必须以 GPL-3.0 公开源代码。
+本项目免费开源。请遵守上游关于禁止付费分发和售卖的声明。使用者应自行确认所导入内容的授权并遵守相关服务条款。
