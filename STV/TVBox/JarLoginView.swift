@@ -9,21 +9,36 @@ final class JarLoginPresenter {
     private var window: UIWindow?
     private var request: String?
     private var skip: (() -> Void)?
+    private var pending: Task<Void, Never>?
+    private var dismissal = JarQuark.Dismissal()
 
-    func update(_ event: JarLoginWatch.Event, request id: String, site: String, cancel: @escaping () -> Void) {
+    func update(_ event: JarLoginWatch.Event, request id: String, site: String,
+                episode: JarQuark.Episode? = nil, cancel: @escaping () -> Void) {
         switch event {
         case .code(let prompt):
-            guard prompt.expires > Date(), let scene = UIApplication.shared.connectedScenes
-                .compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive && $0.windows.contains(where: \.isKeyWindow) }) else {
-                cancel()
-                return
-            }
             // Never replace a pending approval with a code from a different site.
             if let request, request != id { cancel(); return }
+            if prompt.drive == .quark && dismissal.applies(episode) { cancel(); return }
+            guard prompt.expires > Date() else { dismiss(id); cancel(); return }
             self.request = id
+            pending?.cancel()
+            pending = nil
+            guard let scene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive && $0.windows.contains(where: \.isKeyWindow) }) else {
+                // A refreshed code can arrive during a handoff to the Quark app.
+                // Only re-present it if that same request is still waiting on return.
+                guard prompt.drive == .quark else { dismiss(id); cancel(); return }
+                pending = Task { [weak self] in
+                    do { try await Task.sleep(nanoseconds: 450_000_000) } catch { return }
+                    guard let self, self.request == id, !Task.isCancelled else { return }
+                    self.update(event, request: id, site: site, episode: episode, cancel: cancel)
+                }
+                return
+            }
             skip = cancel
             let content = JarLoginView(prompt: prompt, site: site) { [weak self] in
                 guard let self, self.request == id else { return }
+                if prompt.drive == .quark { self.dismissal.record(episode) }
                 self.skip?()
                 self.dismiss(id)
             }
@@ -32,6 +47,7 @@ final class JarLoginPresenter {
             controller.view.backgroundColor = .clear
             controller.view.accessibilityViewIsModal = true
             overlay.rootViewController = controller
+            overlay.accessibilityIdentifier = "tvbox.jar.login.overlay"
             overlay.backgroundColor = .clear
             overlay.windowLevel = .normal + 1
             overlay.isHidden = false
@@ -42,6 +58,8 @@ final class JarLoginPresenter {
 
     private func dismiss(_ id: String) {
         guard request == id else { return }
+        pending?.cancel()
+        pending = nil
         window?.isHidden = true
         window?.rootViewController = nil
         window = nil
@@ -54,7 +72,7 @@ private struct JarLoginView: View {
     let prompt: JarLoginPrompt
     let site: String
     let cancel: () -> Void
-    @Environment(\.scenePhase) private var phase
+    @State private var active = UIApplication.shared.applicationState == .active
     @State private var failedToOpen = false
 
     static func qr(_ url: URL) -> CGImage? {
@@ -62,7 +80,7 @@ private struct JarLoginView: View {
         filter.message = Data(url.absoluteString.utf8)
         filter.correctionLevel = "M"
         guard let image = filter.outputImage else { return nil }
-        return CIContext().createCGImage(image, from: image.extent)
+        return CIContext(options: [.useSoftwareRenderer: true]).createCGImage(image, from: image.extent)
     }
 
     var body: some View {
@@ -76,6 +94,8 @@ private struct JarLoginView: View {
             .padding(20)
         }
         .accessibilityIdentifier("tvbox.jar.login")
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in active = false }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in active = true }
     }
 
     private var panel: some View {
@@ -84,7 +104,7 @@ private struct JarLoginView: View {
             Text("「\(String(site.prefix(44)))」的这条线路需要登录。请核对官方客户端显示的授权信息，扫码后站点可使用你的网盘账号。")
                 .font(.footnote).foregroundStyle(.secondary)
             Group {
-                if phase == .active, let qr = Self.qr(prompt.url) {
+                if active, let qr = Self.qr(prompt.url) {
                     Image(decorative: qr, scale: 1).interpolation(.none).resizable()
                         .padding(16).background(Color.white)
                         .accessibilityLabel("\(prompt.drive.title)登录二维码")

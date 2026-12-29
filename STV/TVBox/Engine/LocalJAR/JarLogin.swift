@@ -33,24 +33,29 @@ struct JarLoginPrompt: Equatable {
         guard expires > now else { return nil }
         // A plugin can write arbitrary files. Never render arbitrary links as sign-in codes.
         guard let drive = Drive(rawValue: record.drive),
-              let raw = record.content, raw.utf8.count <= 2_000,
+              let raw = record.content, let link = validatedLink(raw, drive: drive) else { return .unsupported }
+        return .present(JarLoginPrompt(drive: drive, url: link, expires: expires))
+    }
+
+    static func validatedLink(_ raw: String, drive: Drive) -> URL? {
+        guard raw.utf8.count <= 2_000, raw.hasPrefix("https://" + drive.host + "/"),
               let url = URL(string: raw), url.scheme?.lowercased() == "https",
               url.host?.lowercased() == drive.host,
               url.user == nil, url.password == nil, url.port == nil, url.fragment == nil,
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               parts.percentEncodedPath == (drive == .uc ? "/1_n0ZCv" : "/4_eMHBJ"),
-              let items = parts.queryItems, Set(items.map(\.name)).count == items.count else { return .unsupported }
+              let items = parts.queryItems, Set(items.map(\.name)).count == items.count else { return nil }
         let fields = Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })
         guard let token = fields["token"], !token.isEmpty,
               let client = fields["client_id"], (1...16).contains(client.utf8.count),
-              client.utf8.allSatisfy({ (48...57).contains($0) }) else { return .unsupported }
+              client.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
         let allowed = drive == .uc
             ? ["uc_param_str": "", "uc_biz_str": "S:custom|C:titlebar_fix"]
             : ["ssb": "weblogin", "uc_param_str": "", "uc_biz_str": "S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0"]
         for (key, value) in fields where key != "client_id" && key != "token" {
-            guard allowed[key] == value else { return .unsupported }
+            guard allowed[key] == value else { return nil }
         }
-        return .present(JarLoginPrompt(drive: drive, url: url, expires: expires))
+        return url
     }
 }
 
@@ -62,6 +67,7 @@ final class JarLoginWatch {
     private let folder: Int32
     private let filename = "login-prompt.json"
     private let since: Date
+    private let detail: Bool
     private let observe: Observer
     private let cancel: (String) -> Void
     private let lock = NSLock()
@@ -72,9 +78,10 @@ final class JarLoginWatch {
     private var authenticated = false
     private var failure: String?
 
-    init(folder: URL, since: Date = Date(), observe: @escaping Observer, cancel: @escaping (String) -> Void) {
+    init(folder: URL, since: Date = Date(), detail: Bool = false, observe: @escaping Observer, cancel: @escaping (String) -> Void) {
         self.folder = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         self.since = since
+        self.detail = detail
         self.observe = observe
         self.cancel = cancel
     }
@@ -103,7 +110,7 @@ final class JarLoginWatch {
         // The host can include account fields in its final notification. Remove only
         // this request's notification after JNI returns, preserving the plugin's own store.
         if removeCompleted, let update = JarLoginPrompt.decode(data, since: since, now: Date()),
-           case .complete = update {
+           case .complete(let drive) = update, !detail || drive == .quark {
             var current = stat()
             if fstatat(folder, filename, &current, AT_SYMLINK_NOFOLLOW) == 0,
                current.st_ino == attrs.st_ino, current.st_dev == attrs.st_dev {
@@ -130,15 +137,27 @@ final class JarLoginWatch {
             abandon("扫码已过期，请重新选择线路")
             return
         }
+        // Some mixed JARs ask for an account while building their episode list.
+        // A non-Quark request must never interrupt or extend that list operation.
+        if detail {
+            guard case .present(let prompt) = update, prompt.drive == .quark else {
+                lock.unlock()
+                return
+            }
+        }
         if case .unsupported = update {
             lock.unlock()
             abandon("该登录方式暂不支持，请切换线路")
             return
         }
-        if case .present(let prompt) = update, prompt != last {
-            last = prompt
-            until = min(prompt.expires, since.addingTimeInterval(180))
-            observe(.code(prompt))
+        if case .present(let prompt) = update {
+            let bounded = JarLoginPrompt(drive: prompt.drive, url: prompt.url,
+                                         expires: min(prompt.expires, since.addingTimeInterval(180)))
+            if bounded != last, bounded.expires > now {
+                last = bounded
+                until = bounded.expires
+                observe(.code(bounded))
+            }
         }
         lock.unlock()
     }

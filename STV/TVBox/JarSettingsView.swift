@@ -22,11 +22,14 @@ struct JarSettingsPage {
         var action: Event?
         var selected = false
         var image: CGImage?
+        var imageID: String?
     }
 
     private typealias Object = [String: Any]
     private(set) var rows: [Row] = []
     private(set) var notice = ""
+    private(set) var waiting = false
+    private var placeholder = false
     private var visited = 0
     private var images = 0
     var hasImage: Bool { images > 0 }
@@ -56,11 +59,27 @@ struct JarSettingsPage {
                 rows.append(Row(text: label, action: .click(id, view)))
             }
         }
-        if rows.isEmpty && notice.isEmpty {
+        if rows.isEmpty {
             let links = ui?["links"] as? [Any] ?? []
-            let windows = ui?["windows"] as? [Any] ?? []
-            notice = links.isEmpty && windows.isEmpty ? "操作已结束" : "此设置需要 Android 界面或外部应用"
+            let windows = ui?["windows"] as? [Any]
+            // An Android action can close its menu before its network request
+            // opens the next dialog. A not-yet-populated ImageView is also common.
+            waiting = (windows?.isEmpty == true || placeholder) && links.isEmpty && reply["error"] == nil
+            if notice.isEmpty && !waiting {
+                notice = links.isEmpty && windows == nil ? "操作已结束" : "此设置需要 Android 界面或外部应用"
+            }
         }
+    }
+
+    mutating func waitForWindow(previous: String) {
+        if notice.isEmpty { notice = previous }
+        rows = [Row(text: "正在等待站点响应…")]
+    }
+
+    mutating func endWait() {
+        rows = []
+        waiting = false
+        if notice.isEmpty { notice = "站点没有返回新的设置窗口" }
     }
 
     private static func id(_ value: Any?) -> Int? {
@@ -76,26 +95,35 @@ struct JarSettingsPage {
         return s
     }
 
-    private mutating func node(_ value: Any?, window: Int, depth: Int = 0) {
+    private mutating func node(_ value: Any?, window: Int, depth: Int = 0, parent: Event? = nil, enabled: Bool = true) {
         guard depth < 12, visited < 128, let node = value as? Object,
               node["secure"] as? Bool != true, let type = node["type"] as? String else { return }
         visited += 1
+        let active = enabled && node["enabled"] as? Bool != false
+        // Android list rows often put the listener on a layout around the label.
+        // An explicit listener on a child takes precedence over the parent.
+        var action = active ? parent : nil
+        if active && node["tappable"] as? Bool == true {
+            action = Self.id(node["id"]).map { .click(window, $0) }
+        }
         switch type {
-        case "stack":
-            for child in (node["children"] as? [Object] ?? []).prefix(128) {
-                self.node(child, window: window, depth: depth + 1)
+        case "stack", "scroll", "radios":
+            let children = node["children"] as? [Object] ?? []
+            if children.isEmpty { placeholder = true }
+            for child in children.prefix(128) {
+                self.node(child, window: window, depth: depth + 1, parent: action, enabled: active)
             }
-        case "text":
+        case "text", "button", "radio", "check", "switch":
             guard let label = Self.text(node["text"]) else { return }
-            var row = Row(text: label, selected: node["selected"] as? Bool == true)
-            if node["tappable"] as? Bool == true, node["enabled"] as? Bool != false, let view = Self.id(node["id"]) {
-                row.action = .click(window, view)
-            }
-            rows.append(row)
+            let selected = node["checked"] as? Bool ?? node["selected"] as? Bool ?? false
+            rows.append(Row(text: label, action: action, selected: selected))
+        case "progress", "view":
+            placeholder = true
         case "image":
-            guard images < 2, let png = node["image"] as? String, let image = Self.thumbnail(png) else { return }
+            guard let png = node["image"] as? String, !png.isEmpty else { placeholder = true; return }
+            guard images < 2, let image = Self.thumbnail(png) else { return }
             images += 1
-            rows.append(Row(text: "站点图片", image: image))
+            rows.append(Row(text: "站点图片", action: action, image: image, imageID: LocalJarAuthorization.digest(png)))
         default: break
         }
     }
@@ -119,26 +147,63 @@ final class JarSettingsPanel: ObservableObject, Identifiable {
     let site: String
     @Published private(set) var page = JarSettingsPage("{}")
     @Published private(set) var busy = false
+    @Published private(set) var revision = 0
+    var foreground = true
+    private let loginMenu: Bool
+    @Published private(set) var showQuarkHint = false
     private var send: Send?
 
-    init(_ site: String, send: @escaping Send) {
+    init(_ site: String, loginMenu: Bool = false, send: @escaping Send) {
+        self.loginMenu = loginMenu
         self.site = site
         self.send = send
     }
 
     func update(_ event: JarSettingsPage.Event) async {
-        guard let send else { return }
+        guard let send, foreground, event == .poll || page.rows.contains(where: { $0.action == event }) else { return }
         await load { try await send(event.fields) }
     }
 
-    func load(_ request: () async throws -> String) async {
+    func load(automatic: Bool = false, _ request: () async throws -> String) async {
         guard !busy, send != nil else { return }
         busy = true
         defer { busy = false }
         let raw = try? await request()
         guard send != nil else { return }
-        page = JarSettingsPage(raw ?? "")
+        var next = JarSettingsPage(raw ?? "")
+        if next.waiting { next.waitForWindow(previous: page.waiting ? page.notice : "") }
+        page = next
+        if !automatic {
+            showQuarkHint = false
+            revision += 1
+        }
         if page.rows.isEmpty { await close() }
+    }
+
+    /// Only poll the existing window. Never replay a tap or the plugin action.
+    /// The first frames may be empty or show a menu, a toast or a spinning loader.
+    func followChanges(_ turn: Int, pause: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }) async {
+        let limit = ContinuousClock.now + .seconds(180)
+        var attempts = 10
+        for _ in 0..<90 {
+            guard turn == revision, foreground, send != nil, !Task.isCancelled else { return }
+            guard ContinuousClock.now < limit, page.hasImage || attempts > 0 else { break }
+            attempts = page.hasImage ? 3 : attempts - 1
+            do { try await pause(page.hasImage ? 2_000_000_000 : 750_000_000) } catch { return }
+            guard turn == revision, foreground, let send, !Task.isCancelled else { return }
+            await load(automatic: true) { try await send(JarSettingsPage.Event.poll.fields) }
+        }
+        guard turn == revision, foreground, !busy, send != nil, !Task.isCancelled else { return }
+        if loginMenu, !page.hasImage, !page.rows.contains(where: {
+            $0.action != nil && !["取消", "关闭", "返回"].contains($0.text)
+        }) {
+            // A status heading from the plugin is not proof of a usable account.
+            showQuarkHint = true
+        }
+        if page.waiting {
+            page.endWait()
+            await close()
+        }
     }
 
     // PluginSession keeps settingOpen=true even when an action only produces a toast.
@@ -158,9 +223,11 @@ final class JarSettingsPanel: ObservableObject, Identifiable {
 
 struct JarSettingsView: View {
     @ObservedObject var panel: JarSettingsPanel
+    @Environment(\.scenePhase) private var phase
 
     var body: some View {
         let rows = panel.page.rows
+        let revision = panel.revision
         DSSheet(title: "站点设置", subtitle: panel.site, trailing: {
             if panel.busy { ProgressView() }
             else if !panel.page.rows.isEmpty {
@@ -171,6 +238,10 @@ struct JarSettingsView: View {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     if !panel.page.notice.isEmpty {
                         Text(verbatim: panel.page.notice).foregroundStyle(STVTheme.secondary)
+                    }
+                    if panel.showQuarkHint {
+                        Text("站点暂未提供登录选项。可以返回影片页，选择“夸克”或“夸父”线路尝试扫码。")
+                            .font(.footnote).foregroundStyle(STVTheme.secondary)
                     }
                     ForEach(rows.indices, id: \.self) { i in
                         row(rows[i])
@@ -183,28 +254,35 @@ struct JarSettingsView: View {
         }, footer: { EmptyView() })
         .dsSheetChrome()
         .onDisappear { Task { await panel.close() } }
-        .task {
-            // A QR dialog can change after the scan. Static settings only refresh on demand.
-            for _ in 0..<90 {
-                do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
-                guard !panel.page.rows.isEmpty else { return }
-                if panel.page.hasImage { await panel.update(.poll) }
-            }
+        .task(id: revision) { await panel.followChanges(revision) }
+        .compatOnChange(of: phase) { current in
+            panel.foreground = current == .active
+            if current == .active { Task { await panel.update(.poll) } }
         }
     }
 
     @ViewBuilder private func row(_ row: JarSettingsPage.Row) -> some View {
+        if let action = row.action {
+            Button { Task { await panel.update(action) } } label: {
+                label(row).frame(minHeight: 44).contentShape(Rectangle())
+            }
+        } else { label(row) }
+        if let image = row.image, phase == .active {
+            // Reuse one local QR scan while the host returns the same image.
+            JarQuarkOpenButton(image: image).id(row.imageID).frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder private func label(_ row: JarSettingsPage.Row) -> some View {
         if let image = row.image {
             Image(image, scale: 1, label: Text(row.text)).resizable().interpolation(.none).scaledToFit()
                 .frame(maxWidth: 280, maxHeight: 280).frame(maxWidth: .infinity)
-        } else if let action = row.action {
-            Button { Task { await panel.update(action) } } label: {
-                HStack {
-                    Text(verbatim: row.text).multilineTextAlignment(.leading)
-                    Spacer()
-                    Image(systemName: row.selected ? "checkmark" : "chevron.right")
-                }
-                .frame(minHeight: 44).contentShape(Rectangle())
+                .opacity(phase == .active ? 1 : 0)
+        } else if row.action != nil {
+            HStack {
+                Text(verbatim: row.text).multilineTextAlignment(.leading)
+                Spacer()
+                Image(systemName: row.selected ? "checkmark" : "chevron.right")
             }
         } else {
             Text(verbatim: row.text).foregroundStyle(STVTheme.text)

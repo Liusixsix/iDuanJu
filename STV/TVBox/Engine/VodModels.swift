@@ -182,12 +182,13 @@ enum VodMapper {
 
     private static func jarPriority(_ line: Line) -> Int {
         let name = line.flag
-        if name.contains("扫码") || name.contains("需登录") { return 3 }
+        if name.contains("扫码") || name.contains("需登录") { return JarQuark.matches(name) ? 3 : 4 }
         if line.eps.allSatisfy({ e in
             let url = TVBoxUrl.vod(e.play).url
             return TVBoxUrl.isHttp(url) && TVBoxUrl.isVideo(url)
         }) { return 0 }
-        if name.contains("网盘") || name.contains("云盘") || drive.test(name) { return 3 }
+        if JarQuark.matches(name) { return 3 }
+        if name.contains("网盘") || name.contains("云盘") || drive.test(name) || JarQuark.otherCloudAlias.test(name) { return 4 }
         return direct.test(name) ? 1 : 2
     }
 

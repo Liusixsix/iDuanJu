@@ -523,7 +523,7 @@ final class TVBoxHubModel: ObservableObject {
         Task {
             defer { acting = false }
             if let site = engine.site(item.uid)?.site, site.kind == .jar {
-                let panel = JarSettingsPanel(site.name) { [engine] event in
+                let panel = JarSettingsPanel(site.name, loginMenu: item.action == "LoginShow") { [engine] event in
                     try await engine.jarWindow(item.uid, event: event)
                 }
                 await panel.load { try await engine.action(item.uid, item.action) }

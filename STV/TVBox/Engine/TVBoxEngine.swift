@@ -119,6 +119,7 @@ final class TVBoxEngine {
     /// Ids of sites that changed identity when an old store was migrated.
     private var aliases: [String: String] = [:]
     private var sessions: [String: SpiderSession] = [:]
+    private var jarDetails: [String: JarDetailRequests] = [:]
     private var scopes: [String: (repo: RepoRuntime, http: TVBoxNet.Scope)] = [:]
     private var liveMemory: [String: (text: String, data: LiveData, used: Date)] = [:]
     private var liveRefreshes = Set<String>()
@@ -169,25 +170,37 @@ final class TVBoxEngine {
             for s in r.sites { siteMap[s.uid] = SiteRef(repo: r, site: s.site, uid: s.uid) }
             for l in r.lives { liveMap[l.uid] = LiveRef(repo: r, live: l.live, uid: l.uid) }
         }
-        let closing = locked { () -> [SpiderSession] in
+        let closing = locked { () -> Removed in
             let gone = Set(repos.values.filter { !(now[$0.id]?.sameAs($0) ?? false) }.map(\.id))
             repos = now
             sites = siteMap
             lives = liveMap
             activeRepo = active
             self.aliases = aliases
-            if gone.isEmpty { return [] }
+            if gone.isEmpty { return Removed() }
             for id in gone { scopes[id] = nil }
             liveMemory = liveMemory.filter { !gone.contains($0.value.data.ref.repo.id) }
             return drop { gone.contains($0) }
         }
-        closing.forEach { $0.close() }
+        closing.close()
     }
 
-    /// Under `lock`: removes the sessions of the matching configs.
-    private func drop(_ match: (String) -> Bool) -> [SpiderSession] {
+    private struct Removed {
+        var sessions: [SpiderSession] = []
+        var details: [JarDetailRequests] = []
+
+        func close() {
+            details.forEach { $0.invalidate() }
+            sessions.forEach { $0.close() }
+        }
+    }
+
+    /// Detach atomically under the registry lock, then cancel outside it.
+    private func drop(_ match: (String) -> Bool) -> Removed {
         let keys = sessions.keys.filter { match($0.substringBefore("/")) }
-        return keys.compactMap { sessions.removeValue(forKey: $0) }
+        let owners = jarDetails.keys.filter(match)
+        return Removed(sessions: keys.compactMap { sessions.removeValue(forKey: $0) },
+                       details: owners.compactMap { jarDetails.removeValue(forKey: $0) })
     }
 
     func site(_ uid: String) -> SiteRef? { locked { sites[uid] ?? aliases[uid].flatMap { sites[$0] } } }
@@ -468,7 +481,27 @@ final class TVBoxEngine {
 
     func detail(_ uid: String, _ id: String) async throws -> HGSeriesDetail {
         let ref = try need(uid)
-        let text = try await call(ref, "详情") { try $0.detailContent(ids: [id]) }
+        func fetch() async throws -> String {
+            try await self.call(ref, "详情") { try $0.detailContent(ids: [id]) }
+        }
+        let text: String
+        if ref.site.kind == .jar, platform.jar is LocalJarHost {
+            try Task.checkCancellation()
+            let access = LocalJarAuthorization.Verifier(ref.repo, source: ref.repo.config.jarOf(ref.site))
+            try access.check()
+            let group = try locked { () throws -> JarDetailRequests in
+                guard sites[ref.uid]?.repo.sameAs(ref.repo) == true else { throw CancellationError() }
+                if let existing = jarDetails[ref.repo.id] { return existing }
+                let new = JarDetailRequests()
+                jarDetails[ref.repo.id] = new
+                return new
+            }
+            text = try await group.load(site: ref.uid, video: id, fetch: fetch)
+            guard locked({ jarDetails[ref.repo.id] === group }) else { throw CancellationError() }
+            try access.check()
+        } else {
+            text = try await fetch()
+        }
         return try VodMapper.detail(try VodMapper.root(text, "详情"), uid, id, ref.site, fixer(ref))
     }
 
@@ -509,8 +542,8 @@ final class TVBoxEngine {
         if let p = TVBoxUrl.p2p(id) { throw TVBoxError("\(p) 链接需要 P2P 内核，暂不支持") }
         let config = ref.repo.config
         let text = try await call(ref, "播放") { spider in
-            if let local = spider as? LocalJarSpider, let detail = TVBoxId.parseEpisode(vid)?.id {
-                return try local.play(flag: flag, id: id, detail: detail)
+            if let local = spider as? LocalJarSpider, let episode = TVBoxId.parseEpisode(vid) {
+                return try local.play(flag: flag, id: id, detail: episode.id, episodeIndex: episode.index)
             }
             return try spider.playerContent(flag: flag, id: id, vipFlags: config.flags)
         }
@@ -882,14 +915,10 @@ final class TVBoxEngine {
     /// Drops a config's running spiders and cached scripts, so an explicit refresh really runs the newest code.
     func restart(_ repoId: String) {
         scriptCache.clear()
-        locked { drop { $0 == repoId } }.forEach { $0.close() }
+        locked { drop { $0 == repoId } }.close()
     }
 
     func shutdown() {
-        let all = locked { () -> [SpiderSession] in
-            defer { sessions.removeAll() }
-            return Array(sessions.values)
-        }
-        all.forEach { $0.close() }
+        locked { drop { _ in true } }.close()
     }
 }

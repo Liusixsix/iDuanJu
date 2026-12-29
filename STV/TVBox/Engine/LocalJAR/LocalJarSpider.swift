@@ -89,7 +89,7 @@ final class LocalJarSpider: Spider {
         try authorization.check(file: file)
     }
 
-    private func call(_ params: [String: Any], seconds: Int? = nil) throws -> String {
+    private func call(_ params: [String: Any], seconds: Int? = nil, episode: JarQuark.Episode? = nil) throws -> String {
         guard file != nil else { throw TVBoxError("JAR 尚未初始化") }
         let id = UUID().uuidString
         var input = base
@@ -97,11 +97,12 @@ final class LocalJarSpider: Spider {
         input["request"] = id
         input["deadline"] = seconds ?? LocalJarOperation.request.seconds(site)
         let watch: JarLoginWatch?
-        if params["play"] != nil, let folder = base["cache"] as? String {
-            watch = JarLoginWatch(folder: URL(fileURLWithPath: folder), observe: { [weak self] event in
+        let isDetail = params["ids"] != nil
+        if (params["play"] != nil || isDetail), let folder = base["cache"] as? String {
+            watch = JarLoginWatch(folder: URL(fileURLWithPath: folder), detail: isDetail, observe: { [weak self] event in
                 DispatchQueue.main.async { [weak self] in
                     if case .code = event, self?.isCurrent(id) != true { return }
-                    JarLoginPresenter.shared.update(event, request: id, site: self?.site.name ?? "") { [weak self] in
+                    JarLoginPresenter.shared.update(event, request: id, site: self?.site.name ?? "", episode: episode) { [weak self] in
                         self?.cancelLogin(id)
                     }
                 }
@@ -188,7 +189,7 @@ final class LocalJarSpider: Spider {
         try play(flag: flag, id: id, detail: detailID)
     }
 
-    func play(flag: String, id: String, detail: String) throws -> String {
+    func play(flag: String, id: String, detail: String, episodeIndex: Int? = nil) throws -> String {
         // A read-only state poll asks JavaHost to create its emulated Activity.
         // No arbitrary action, link or click is dispatched on the user's behalf.
         if !preparedActivity, host === LocalJarHost.shared {
@@ -196,7 +197,8 @@ final class LocalJarSpider: Spider {
             _ = try? window(["kind": "poll"])
             try check()
         }
-        return try call(["flag": flag, "play": id, "detailID": detail])
+        let episode = episodeIndex.map { JarQuark.Episode(site: uid, detail: detail, index: $0) }
+        return try call(["flag": flag, "play": id, "detailID": detail], episode: episode)
     }
 
     func action(_ action: String) throws -> String { try call(["spiderAction": action]) }
