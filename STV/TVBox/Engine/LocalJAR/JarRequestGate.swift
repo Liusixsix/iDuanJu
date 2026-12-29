@@ -1,18 +1,22 @@
 import Foundation
 
-/// Prefer an explicit playback or detail over queued searches/speed probes.
+/// Stable FIFO within each tier: detail/playback, other user requests, background work.
 /// Never interrupt a live JNI call just to make room for a new one.
 actor JarRequestGate {
     private struct Waiter {
         let id: UUID
         let interactive: Bool
+        let priority: Bool
+        let site: String?
         let ready: CheckedContinuation<Void, Error>
     }
 
     private let capacity: Int
     private var free: Int
     private var queue = [Waiter]()
+    private var activeSites = Set<String>()
     private let waitMs: Int
+    var waiterCount: Int { queue.count }
 
     init(_ capacity: Int, waitMs: Int = 8_000) {
         self.capacity = capacity
@@ -26,27 +30,48 @@ actor JarRequestGate {
         try await run(interactive: false, operation)
     }
 
-    func run<T>(interactive: Bool, _ operation: @escaping () async throws -> T) async throws -> T {
+    private func available(_ site: String?) -> Bool {
+        guard let site else { return true }
+        return !activeSites.contains(site)
+    }
+
+    func run<T>(interactive: Bool, priority: Bool = false, site: String? = nil,
+                _ operation: @escaping () async throws -> T) async throws -> T {
         try Task.checkCancellation()
-        if free > 0 { free -= 1 }
+        // A serial spider cannot use two slots. Keep the second one available
+        // for a different site while requests for the first wait in priority order.
+        if free > 0 && available(site) {
+            free -= 1
+            if let site { activeSites.insert(site) }
+        }
         else {
             let id = UUID()
-            let timeout = interactive ? Task {
+            // Preserve the existing wait limit when both global slots are busy.
+            // A request waiting solely on its own spider used to be admitted
+            // immediately and waited for the active call's native deadline.
+            let timeout = interactive && free == 0 ? Task {
                 try await Task.sleep(nanoseconds: UInt64(waitMs) * 1_000_000)
                 remove(id, error: SpiderTimeout("JAR 引擎正在处理其他站点，请稍后重试"))
             } : nil
             defer { timeout?.cancel() }
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
-                    queue.append(Waiter(id: id, interactive: interactive, ready: continuation))
+                    queue.append(Waiter(id: id, interactive: interactive, priority: interactive && priority, site: site, ready: continuation))
                 }
             } onCancel: {
                 Task { await self.remove(id, error: CancellationError()) }
             }
         }
         defer {
-            if queue.isEmpty { free += 1 }
-            else { queue.remove(at: queue.firstIndex(where: \.interactive) ?? 0).ready.resume() }
+            if let site { activeSites.remove(site) }
+            let next = queue.firstIndex { $0.priority && available($0.site) }
+                ?? queue.firstIndex { $0.interactive && available($0.site) }
+                ?? queue.firstIndex { available($0.site) }
+            if let next {
+                let admitted = queue.remove(at: next)
+                if let site = admitted.site { activeSites.insert(site) }
+                admitted.ready.resume()
+            } else { free += 1 }
         }
         try Task.checkCancellation()
         return try await operation()

@@ -144,6 +144,7 @@ struct ParseChain {
         let headers: [String: String]
         let flag: String
         let scripts: [String]
+        let localJar: Bool
         let manual: Manual?
     }
 
@@ -151,7 +152,8 @@ struct ParseChain {
     func resolve(_ r: PlayerResult, _ flag: String, click: String = "", localJar: Bool = false, manual: Manual? = nil) async throws -> ParsedVideo {
         guard let first = r.urls.first?.url else { throw ProviderError.upstream(r.message.nonEmptyOr("站点没有返回播放地址")) }
         if let p = TVBoxUrl.p2p(first) { throw TVBoxError("\(p) 链接需要 P2P 内核，暂不支持") }
-        let ctx = Ctx(headers: r.headers, flag: flag.nonEmptyOr(r.flag), scripts: [r.click, click].filter { !$0.trimmed.isEmpty }, manual: manual)
+        let ctx = Ctx(headers: r.headers, flag: flag.nonEmptyOr(r.flag), scripts: [r.click, click].filter { !$0.trimmed.isEmpty },
+                      localJar: localJar, manual: manual)
         if r.playUrl.hasPrefix("json:") { return try await json(TVBoxParse(name: "json", type: 1, url: String(r.playUrl.dropFirst(5))), first, ctx) }
         if r.playUrl.hasPrefix("parse:") {
             let name = String(r.playUrl.dropFirst(6))
@@ -184,6 +186,11 @@ struct ParseChain {
             do { return try await run(p, url, ctx) } catch {
                 try Task.checkCancellation()
                 if config.parses.count == 1 { throw error }
+                if ctx.localJar {
+                    // Type 4 already ran the entire eligible race, including its sniff fallback.
+                    if p.type == 4 { throw error }
+                    return try await superParse(url, ctx, failed: (p, error))
+                }
             }
         }
         return try await superParse(url, ctx)
@@ -258,15 +265,41 @@ struct ParseChain {
         return ParsedVideo(urls: [PlayUrl(name: "", url: s.url)], headers: s.headers, via: via)
     }
 
+    /// Within one resolution the target suffix, click scripts and rules are fixed.
+    /// Aliases may share an endpoint, while headers and the transport can change the result.
+    private enum Attempt: Hashable {
+        case web(Data, [String: Data])
+        case json(Data, [String: Data])
+        case plugin(TVBoxParse)
+
+        init(_ p: TVBoxParse, _ ctx: Ctx) {
+            switch p.type {
+            case 0:
+                let headers = p.headers.isEmpty ? ctx.headers : p.headers
+                self = .web(Data(p.url.utf8), headers.mapValues { Data($0.utf8) })
+            case 1: self = .json(Data(p.url.utf8), p.headers.mapValues { Data($0.utf8) })
+            default: self = .plugin(p)
+            }
+        }
+    }
+
     /// 超级解析: JSON parses and (at most two at a time) browser parses race; the first playable address wins and cancels the rest.
-    private func superParse(_ url: String, _ ctx: Ctx) async throws -> ParsedVideo {
+    private func superParse(_ url: String, _ ctx: Ctx, failed: (parser: TVBoxParse, error: Error)? = nil) async throws -> ParsedVideo {
         let jsons = candidates(1, ctx.flag), webs = candidates(0, ctx.flag)
         let exts = jar == nil ? [] : candidates(2, ctx.flag) + candidates(3, ctx.flag)
-        if jsons.isEmpty && webs.isEmpty && exts.isEmpty { return try await sniff(url, ctx.headers, ctx) }
+        var tasks = jsons + exts + webs
+        if tasks.isEmpty { return try await sniff(url, ctx.headers, ctx) }
+        if ctx.localJar {
+            // Apply flag selection first. Exhausting matching entries must not
+            // widen the set or send the original URL to an unrequested browser.
+            var seen = Set<Attempt>()
+            if let failed { seen.insert(Attempt(failed.parser, ctx)) }
+            tasks = tasks.filter { seen.insert(Attempt($0, ctx)).inserted }
+            if tasks.isEmpty, let failed { throw failed.error }
+        }
         let gate = AsyncGate(2)
         let budget = UInt64(timeoutMs) * 2_000_000
         return try await withThrowingTaskGroup(of: Result<ParsedVideo, Error>?.self) { group in
-            let tasks = jsons + exts + webs
             for p in tasks {
                 group.addTask {
                     do {
@@ -310,6 +343,15 @@ actor AsyncGate {
         try await enter()
         defer { leave() }
         return try await body()
+    }
+
+    /// Speculative work must never queue behind a bulk request.
+    func runIfFree(_ body: @escaping () async throws -> Void) async throws {
+        guard free > 0 else { return }
+        free -= 1
+        defer { leave() }
+        try Task.checkCancellation()
+        try await body()
     }
 
     private func enter() async throws {

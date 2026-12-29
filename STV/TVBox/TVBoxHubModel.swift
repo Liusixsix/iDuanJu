@@ -172,6 +172,7 @@ final class SitePane: ObservableObject {
     /// retain a native request slot. Leave finished lists and selections intact.
     func suspendJarLoads() {
         guard isJar else { return }
+        engine.discardPendingActivity(uid)
         if loading, let current = job {
             turn += 1
             job = nil

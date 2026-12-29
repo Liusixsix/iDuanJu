@@ -145,6 +145,98 @@ final class JarLoginTests: XCTestCase {
         }
     }
 
+    func testDetailsAndPlaybackPassQueuedRefreshesButKeepTheirOrder() async throws {
+        let gate = JarRequestGate(2)
+        let events = ["批量搜索", "首页", "详情", "分类", "播放"].map { expectation(description: $0) }
+        try await gate.run(interactive: false) {
+            // Keep one slot occupied throughout; releasing the other must admit exactly one waiter.
+            let jobs = try await gate.run(interactive: true) {
+                var tasks: [Task<Void, Error>] = []
+                for (i, event) in events.enumerated() {
+                    tasks.append(Task {
+                        try await gate.run(interactive: i != 0, priority: i == 2 || i == 4) { event.fulfill() }
+                    })
+                    for _ in 0..<200 {
+                        if await gate.waiterCount == tasks.count { break }
+                        try await Task.sleep(nanoseconds: 5_000_000)
+                    }
+                    let count = await gate.waiterCount
+                    XCTAssertEqual(count, tasks.count)
+                }
+                return tasks
+            }
+            for job in jobs { try await job.value }
+        }
+        await fulfillment(of: [2, 4, 1, 3, 0].map { events[$0] }, timeout: 2, enforceOrder: true)
+    }
+
+    func testOneSiteCannotHoldBothSlotsWhileASecondSiteOpens() async throws {
+        let gate = JarRequestGate(2, waitMs: 300)
+        let events = ["另一站", "详情", "分类"].map { expectation(description: $0) }
+        let jobs = try await gate.run(interactive: true, site: "a") {
+            var tasks: [Task<Void, Error>] = []
+            for i in [2, 1] {
+                tasks.append(Task {
+                    try await gate.run(interactive: true, priority: i == 1, site: "a") { events[i].fulfill() }
+                })
+                for _ in 0..<100 {
+                    if await gate.waiterCount == tasks.count { break }
+                    try await Task.sleep(nanoseconds: 2_000_000)
+                }
+                let waiting = await gate.waiterCount
+                XCTAssertEqual(waiting, tasks.count)
+            }
+            try await gate.run(interactive: true, priority: true, site: "b") { events[0].fulfill() }
+            return tasks
+        }
+        for task in jobs { try await task.value }
+        await fulfillment(of: events, timeout: 2, enforceOrder: true)
+    }
+
+    func testSessionPrioritizesOnlyQueuedJarWorkAndSkipsBusyWarmup() async throws {
+        final class Stub: Spider {
+            let release = DispatchSemaphore(value: 0)
+            func interrupt() { release.signal() }
+        }
+        for kind in [SiteKind.jar, .cmsJson] {
+            let stub = Stub()
+            let session = SpiderSession("离线", kind: kind, create: { stub })
+            defer { stub.release.signal(); session.close() }
+            try await session.callIfIdle(500, "预热") { _ in XCTFail("Cold session ran speculative work") }
+            XCTAssertFalse(session.ready)
+            let started = expectation(description: "First call running")
+            let done = expectation(description: "First call finished")
+            let running = Task {
+                try await session.call(5_000, "首页") { _ in
+                    started.fulfill()
+                    XCTAssertEqual(stub.release.wait(timeout: .now() + 4), .success)
+                    done.fulfill()
+                }
+            }
+            await fulfillment(of: [started], timeout: 2)
+            try await session.callIfIdle(500, "预热") { _ in XCTFail("Busy session ran speculative work") }
+            let events = ["分类", "详情", "首页刷新", "播放"].map { expectation(description: $0) }
+            var jobs: [Task<Void, Error>] = []
+            for (i, event) in events.enumerated() {
+                jobs.append(Task {
+                    try await session.call(1_000, "测试", priority: i == 1 || i == 3) { _ in event.fulfill() }
+                })
+                for _ in 0..<200 where session.waiterCount != jobs.count {
+                    try await Task.sleep(nanoseconds: 5_000_000)
+                }
+                XCTAssertEqual(session.waiterCount, jobs.count)
+            }
+            stub.release.signal()
+            try await running.value
+            for job in jobs { try await job.value }
+            let order = kind == .jar ? [1, 3, 0, 2] : [0, 1, 2, 3]
+            await fulfillment(of: [done] + order.map { events[$0] }, timeout: 2, enforceOrder: true)
+            var visits = 0
+            try await session.callIfIdle(1_000, "预热") { _ in visits += 1 }
+            XCTAssertEqual(visits, kind == .jar ? 1 : 0)
+        }
+    }
+
     func testInteractiveWaitIsBoundedAndCancellationReleasesQueue() async throws {
         let gate = JarRequestGate(1, waitMs: 80)
         let entered = expectation(description: "slow search acquired")

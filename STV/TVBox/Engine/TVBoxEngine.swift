@@ -1,4 +1,7 @@
 import Foundation
+#if STV_LOCAL_JAR
+import UIKit
+#endif
 
 struct TVBoxSiteRef: Hashable, Identifiable {
     let uid: String
@@ -134,6 +137,7 @@ final class TVBoxEngine {
     private var sessions: [String: SpiderSession] = [:]
     private var jarDetails: [String: JarDetailRequests] = [:]
     private var jarPlayback: [String: JarPlaybackRequests] = [:]
+    private var pendingActivity: (site: String, token: UUID)?
     private var scopes: [String: (repo: RepoRuntime, http: TVBoxNet.Scope)] = [:]
     private var liveMemory: [String: (text: String, data: LiveData, used: Date)] = [:]
     private var liveRefreshes = Set<String>()
@@ -337,23 +341,22 @@ final class TVBoxEngine {
     }
 
     private func call<T>(_ ref: SiteRef, _ what: String, jar: LocalJarOperation = .request, interactive: Bool = true,
-                         retryStopped: Bool = true,
+                         priority: Bool = false, retryStopped: Bool = true,
                          _ block: @escaping (Spider) throws -> T) async throws -> T {
-        func invoke(_ ms: Int) async throws -> T {
-            do { return try await session(ref).call(ms, what, block) }
-            catch is SpiderStopped where retryStopped { return try await session(ref).call(ms, what, block) }
+        func invoke(_ ms: Int, priority: Bool = false) async throws -> T {
+            do { return try await session(ref).call(ms, what, priority: priority, block) }
+            catch is SpiderStopped where retryStopped { return try await session(ref).call(ms, what, priority: priority, block) }
         }
         guard ref.site.kind == .jar, let host = platform.jar as? LocalJarHost else {
             return try await invoke(ref.site.timeoutMs)
         }
         let queued = ProcessInfo.processInfo.systemUptime
         func run() async throws -> T {
-            // A user opening a site or category has the same queue priority
-            // and wait limit as a detail. Bulk search and speed probes opt out.
-            try await host.operations.run(interactive: interactive) {
+            // Playback and detail precede queued browsing, never an active request.
+            try await host.operations.run(interactive: interactive, priority: priority, site: ref.uid) {
                 if interactive { JarTiming.record(.requestSlot, since: queued) }
                 try Task.checkCancellation()
-                return try await invoke(jar.watchdogMs(ref.site))
+                return try await invoke(jar.watchdogMs(ref.site), priority: priority)
             }
         }
         if !interactive { return try await host.background.run { try await run() } }
@@ -367,16 +370,25 @@ final class TVBoxEngine {
         Task.detached(priority: .utility) { [self] in try? await session(ref).warm() }
     }
 
-    /// The visible, explicitly selected site can have fresh cards on disk but
-    /// no session yet. Prepare just that session. No home, details or play calls.
+    /// A retained Swift session can outlive its underlying Java runtime.
+    /// Only the explicitly selected site may reopen it, never a history lookup.
     func prepareSelectedJar(_ uid: String) async {
-        guard let ref = site(uid), ref.site.kind == .jar, status(uid) == .idle,
+        guard let ref = site(uid), ref.site.kind == .jar, status(uid) != .loading,
               let host = platform.jar as? LocalJarHost else { return }
         try? await host.background.run { [self] in
             try await host.operations.prepareIfIdle { [self] in
-                guard !Task.isCancelled, site(uid)?.repo === ref.repo, status(uid) == .idle else { return }
+                guard !Task.isCancelled, site(uid)?.repo === ref.repo else { return }
                 try LocalJarAuthorization.verify(ref.repo, source: ref.repo.config.jarOf(ref.site))
-                try await session(ref).warm()
+                switch status(uid) {
+                case .idle: try await session(ref).warm()
+                case .ready:
+                    let existing = locked { sessions[ref.repo.id + "/" + ref.uid] }
+                    let timeout = LocalJarOperation.initialize.watchdogMs(ref.site)
+                    try await existing?.callIfIdle(timeout, "恢复站点") { spider in
+                        try (spider as? LocalJarSpider)?.prepareIfEvicted()
+                    }
+                case .loading: break
+                }
             }
         }
     }
@@ -541,10 +553,10 @@ final class TVBoxEngine {
         }
     }
 
-    func detail(_ uid: String, _ id: String) async throws -> HGSeriesDetail {
+    func detail(_ uid: String, _ id: String, preparePlayback: Bool = false) async throws -> HGSeriesDetail {
         let ref = try need(uid)
         func fetch(_ sourceID: String) async throws -> HGSeriesDetail {
-            let text = try await self.call(ref, "详情") { try $0.detailContent(ids: [id]) }
+            let text = try await self.call(ref, "详情", priority: true) { try $0.detailContent(ids: [id]) }
             return try VodMapper.detail(try VodMapper.root(text, "详情"), sourceID, id, ref.site, self.fixer(ref))
         }
         guard ref.site.kind == .jar, platform.jar is LocalJarHost else { return try await fetch(uid) }
@@ -569,7 +581,48 @@ final class TVBoxEngine {
         if ContentFilter.isBlocked([detail.title] + detail.tags) { throw TVBoxError("该内容已被过滤") }
         // Keep the caller's migrated source alias. Line ids and episode indices stay untouched.
         detail.source = .tvbox(uid)
+        if preparePlayback, !Task.isCancelled, detail.lines.contains(where: { !$0.episodes.isEmpty && JarQuark.matches($0.name) }) {
+            scheduleQuarkActivity(ref, id, group)
+        }
         return detail
+    }
+
+    func discardPendingActivity(_ uid: String) {
+        locked { if pendingActivity?.site == uid { pendingActivity = nil } }
+    }
+
+    /// A detail opened in the catalog may need an emulated Android Activity for
+    /// Quark. Poll the existing session only, never start Java or request media.
+    private func scheduleQuarkActivity(_ ref: SiteRef, _ id: String, _ group: JarDetailRequests) {
+        guard let host = platform.jar as? LocalJarHost else { return }
+        let repoID = ref.repo.id, key = repoID + "/" + ref.uid, token = UUID()
+        let revision = JarQuarkSession.revision(for: repoID)
+        guard let existing = locked({ () -> SpiderSession? in
+            guard jarDetails[repoID] === group, let session = sessions[key], session.ready, !session.dead else { return nil }
+            pendingActivity = (ref.uid, token)
+            return session
+        }) else { return }
+        Task(priority: .utility) { [weak self, weak existing] in
+            // Let an immediate tap go through first. Do not cancel a native call
+            // already in flight, which would also invalidate its shared session.
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard let self, let existing else { return }
+            defer { self.locked { if self.pendingActivity?.token == token { self.pendingActivity = nil } } }
+            #if STV_LOCAL_JAR
+            guard await MainActor.run(body: { UIApplication.shared.applicationState == .active }),
+                  !ProcessInfo.processInfo.isLowPowerModeEnabled,
+                  ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue else { return }
+            #endif
+            try? await host.background.runIfFree {
+                try await host.operations.prepareIfIdle {
+                    try await existing.callIfIdle(8_000, "准备夸克播放") { spider in
+                        guard self.locked({ self.pendingActivity?.token == token && self.sessions[key] === existing &&
+                            self.jarDetails[repoID] === group }), JarQuarkSession.revision(for: repoID) == revision else { return }
+                        try (spider as? LocalJarSpider)?.preparePlaybackIfNeeded(detail: id)
+                    }
+                }
+            }
+        }
     }
 
     func action(_ uid: String, _ action: String) async throws -> String {
@@ -612,6 +665,7 @@ final class TVBoxEngine {
         }
         try Task.checkCancellation()
         let repoID = ref.repo.id
+        discardPendingActivity(ref.uid)
         let revision = JarQuarkSession.revision(for: repoID)
         let access = LocalJarAuthorization.Verifier(ref.repo, source: ref.repo.config.jarOf(ref.site))
         try access.check()
@@ -641,7 +695,7 @@ final class TVBoxEngine {
                                  revision: UInt64?) async throws -> HGResolvedVideo {
         let config = ref.repo.config
         // A JAR may present an authorization prompt. Never replay it automatically.
-        let text = try await call(ref, "播放", retryStopped: revision == nil) { spider in
+        let text = try await call(ref, "播放", priority: true, retryStopped: revision == nil) { spider in
             if let local = spider as? LocalJarSpider, let episode = TVBoxId.parseEpisode(vid) {
                 // This call may have waited in the native queue through a login change.
                 if let revision, JarQuarkSession.revision(for: ref.repo.id) != revision { throw CancellationError() }

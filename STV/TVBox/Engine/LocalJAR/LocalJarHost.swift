@@ -1,6 +1,7 @@
 import Foundation
 #if STV_LOCAL_JAR
 import TVAppleRuntime
+import UIKit
 #endif
 
 /// Gnoix's in-process JSON ABI. No HTTP control endpoint or second device.
@@ -75,6 +76,7 @@ final class LocalJarHost: JarHost {
     let archive: JarArchive
     let directory: URL
     private let adapter: Invoke?
+    let prepareActivity: Bool
     // Queue before SpiderSession starts its timer. Keep a native bound as well
     // for blocking proxy calls and native work that outlives a cancelled task.
     private static let concurrency = 2
@@ -83,11 +85,50 @@ final class LocalJarHost: JarHost {
     let background = AsyncGate(LocalJarHost.concurrency - 1)
     private let slots = DispatchSemaphore(value: LocalJarHost.concurrency)
 
-    init(directory: URL, vault: JarQuarkVault = .shared, invoke: Invoke? = nil) {
+    // A hint only. JavaHost owns eviction and can hold at most two runtimes.
+    // A new generation prevents a sibling reopening the same runtime from
+    // making its old sessions appear ready again.
+    private let warmthLock = NSLock()
+    private var recent: [(key: String, generation: UUID)] = []
+    private var memoryWarning: NSObjectProtocol?
+
+    init(directory: URL, vault: JarQuarkVault = .shared, prepareActivity: Bool = false, invoke: Invoke? = nil) {
         self.vault = vault
         self.directory = directory
         archive = JarArchive(directory: directory.appendingPathComponent("archives"))
         adapter = invoke
+        self.prepareActivity = invoke == nil || prepareActivity
+        #if STV_LOCAL_JAR
+        if invoke == nil {
+            memoryWarning = NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
+            ) { [weak self] _ in self?.forgetWarmth() }
+        }
+        #endif
+    }
+
+    deinit {
+        if let memoryWarning { NotificationCenter.default.removeObserver(memoryWarning) }
+    }
+
+    func forgetWarmth() {
+        warmthLock.lock()
+        recent.removeAll()
+        warmthLock.unlock()
+    }
+
+    func recordUse(_ key: String) -> UUID {
+        warmthLock.lock(); defer { warmthLock.unlock() }
+        let generation = recent.first { $0.key == key }?.generation ?? UUID()
+        recent.removeAll { $0.key == key }
+        recent.append((key, generation))
+        if recent.count > 2 { recent.removeFirst() }
+        return generation
+    }
+
+    func isWarm(_ generation: UUID) -> Bool {
+        warmthLock.lock(); defer { warmthLock.unlock() }
+        return recent.contains { $0.generation == generation }
     }
 
     let supportsParsers = false

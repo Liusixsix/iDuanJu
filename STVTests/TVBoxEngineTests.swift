@@ -798,6 +798,92 @@ final class TVBoxEngineTests: XCTestCase {
         XCTAssertTrue(e.contains("解析"))
     }
 
+    func testLocalJarSkipsFailedPreferredAndAliasesOnlyForThisResolution() async throws {
+        let http = CannedHttp()
+        http.bodies["https://backup.example/"] = #"{"url":"https://v.example/ok.m3u8"}"#
+        let parsers = #"""
+        "flags":["qq"],"parses":[
+            {"name":"首选","type":1,"url":"https://bad.example/?u="},
+            {"name":"别名","type":1,"url":"https://bad.example/?u=","ext":{"flag":["qq"]}},
+            {"name":"备用","type":1,"url":"https://backup.example/?u=","ext":{"flag":["qq"]}},
+            {"name":"其他","type":1,"url":"https://other.example/?u=","ext":{"flag":["iqiyi"]}}
+        ]
+        """#
+        let c = try chain(parsers, http, preferred: "首选")
+        let page = try PlayerResult.parse(#"{"parse":1,"url":"https://x.example/1.html"}"#)
+        let video = try await c.resolve(page, "qq", localJar: true)
+        XCTAssertEqual(video.via, "备用")
+        XCTAssertEqual(http.requests.map(\.url), ["https://bad.example/?u=https://x.example/1.html",
+                                                "https://backup.example/?u=https://x.example/1.html"])
+        http.bodies["https://bad.example/"] = #"{"url":"https://v.example/fixed.m3u8"}"#
+        let retry = try await c.resolve(page, "qq", localJar: true)
+        XCTAssertEqual(retry.via, "首选")
+        XCTAssertEqual(http.requests.count, 3)
+    }
+
+    func testLocalJarPreferredSuperParseRunsEachTransportOnce() async throws {
+        let http = CannedHttp(), web = Counter()
+        sniffer.answer = { _ in web.add(); throw TVBoxError("嗅探失败") }
+        let parsers = #"""
+        "parses":[
+            {"name":"超级","type":4,"url":""},
+            {"name":"甲","type":1,"url":"https://one.example/?u="},
+            {"name":"乙","type":1,"url":"https://one.example/?u="},
+            {"name":"网页一","type":0,"url":"https://one.example/?u="},
+            {"name":"网页二","type":0,"url":"https://one.example/?u="}
+        ]
+        """#
+        let c = try chain(parsers, http, preferred: "超级")
+        let page = try PlayerResult.parse(#"{"jx":1,"url":"https://x.example/1.html"}"#)
+        _ = await failure { _ = try await c.resolve(page, "qq", localJar: true) }
+        XCTAssertEqual(http.requests.count, 1)
+        XCTAssertEqual(web.value, 1)
+    }
+
+    func testLocalJarExhaustedFlagDoesNotBroadenToOtherParsersOrBrowser() async throws {
+        let http = CannedHttp()
+        http.bodies["https://one.example/"] = "{}"
+        let parsers = #"""
+        "parses":[
+            {"name":"首选","type":1,"url":"https://one.example/?u=","ext":{"flag":["qq"]}},
+            {"name":"通用","type":1,"url":"https://other.example/?u="}
+        ]
+        """#
+        let c = try chain(parsers, http, preferred: "首选")
+        let page = try PlayerResult.parse(#"{"jx":1,"url":"https://x.example/1.html"}"#)
+        let error = await failure { _ = try await c.resolve(page, "qq", localJar: true) }
+        XCTAssertTrue(error.contains("首选"), error)
+        XCTAssertEqual(http.requests.count, 1)
+        XCTAssertTrue(sniffer.requests.isEmpty)
+    }
+
+    func testLocalJarBrowserUsesEffectiveHeadersAndKeepsOriginalPageFallback() async throws {
+        let http = CannedHttp(), rejected = Counter()
+        sniffer.answer = { request in
+            if request.headers["User-Agent"] == "old" {
+                rejected.add()
+                throw TVBoxError("失败")
+            }
+            return SniffResult(url: "https://v.example/ok.mp4", headers: [:])
+        }
+        let parsers = #"""
+        "parses":[
+            {"name":"默认请求头","type":0,"url":"https://web.example/?u="},
+            {"name":"重复","type":0,"url":"https://web.example/?u=","ext":{"header":{"ua":"old"}}},
+            {"name":"备用","type":0,"url":"https://web.example/?u=","ext":{"header":{"ua":"new"}}}
+        ]
+        """#
+        let c = try chain(parsers, http, preferred: "默认请求头")
+        let page = try PlayerResult.parse(#"{"jx":1,"url":"https://x.example/1.html","header":{"ua":"old"}}"#)
+        let video = try await c.resolve(page, "qq", localJar: true)
+        XCTAssertEqual(video.via, "备用")
+        XCTAssertEqual(rejected.value, 1)
+        let fallback = try chain(#""parses":[{"name":"超级","type":4},{"name":"扩展","type":2,"url":"Demo"}]"#, http, preferred: "超级")
+        _ = await failure { _ = try await fallback.resolve(page, "qq", localJar: true) }
+        XCTAssertEqual(rejected.value, 2)
+        XCTAssertEqual(sniffer.requests.last?.url, "https://x.example/1.html")
+    }
+
     func testJsonResultsThatStillNeedABrowserAndJarExtensions() async throws {
         let http = CannedHttp()
         http.bodies["https://p.example/"] = #"{"parse":1,"url":"https://player.example/?id=1","header":{"Referer":"https://p.example"}}"#
@@ -1054,6 +1140,98 @@ final class TVBoxEngineTests: XCTestCase {
         XCTAssertTrue(message.contains("允许本机运行 JAR"), message)
         XCTAssertTrue(TVBoxStub.seen.isEmpty, "History must not fetch the archive")
         XCTAssertEqual(calls.value, 0)
+    }
+
+    func testReselectingEvictedJarReopensOnlyTheRequestedRuntime() async throws {
+        let repoID = UUID().uuidString
+        let sites = try ["a", "b", "c"].map { key -> TVBoxSite in
+            try JarFixture.jar("demo/\(key).class").write(to: tmp.appendingPathComponent("local/\(key).jar"))
+            return TVBoxSite(key: key, name: key, type: 3, api: "csp_" + key, jar: "clan://localhost/\(key).jar")
+        }
+        let config = TVBoxConfig(sites: sites)
+        let starts = Counter(), pages = Counter()
+        let host = LocalJarHost(directory: tmp.appendingPathComponent("jar")) { raw in
+            let input = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+            let params = try XCTUnwrap(input["params"] as? [String: Any])
+            if params["_warm"] != nil {
+                if starts.add() == 4 { XCTAssertEqual(input["key"] as? String, "a") }
+                return #"{"result":{}}"#
+            }
+            pages.add()
+            return #"{"result":{"list":[{"vod_id":"1","vod_name":"离线"}]}}"#
+        }
+        let local = makeEngine(jarHost: host)
+        defer {
+            local.shutdown()
+            LocalJarAuthorization.setAllowed(false, for: repoID, config: config)
+        }
+        LocalJarAuthorization.setAllowed(true, for: repoID, config: config)
+        local.setRepos([RepoRuntime(repoID, "离线", config, trusted: true, allowPrivate: false, local: true)], active: repoID)
+        let uids = sites.map { TVBoxConfig.siteUid(repoID, $0.key) }
+        for uid in uids { _ = try await collect(local.home(uid)) }
+        XCTAssertEqual(local.status(uids[0]), .ready)
+        XCTAssertEqual(starts.value, 3)
+        await local.prepareSelectedJar(uids[1])
+        XCTAssertEqual(starts.value, 3)
+        await local.prepareSelectedJar(uids[0])
+        await local.prepareSelectedJar(uids[0])
+        XCTAssertEqual(starts.value, 4)
+        host.forgetWarmth()
+        LocalJarAuthorization.setAllowed(false, for: repoID, config: config)
+        await local.prepareSelectedJar(uids[0])
+        XCTAssertEqual(starts.value, 4)
+        XCTAssertEqual(pages.value, 3)
+        XCTAssertTrue(TVBoxStub.seen.isEmpty)
+    }
+
+    func testQuarkDetailPreparesOnlyWindowAndPlayReusesIt() async throws {
+        let repoID = UUID().uuidString
+        let config = try config(#"{"spider":"clan://localhost/offline.jar","sites":[{"key":"a","type":3,"api":"csp_Offline"}]}"#, "clan://localhost/cfg.json")
+        let uid = TVBoxConfig.siteUid(repoID, "a")
+        try JarFixture.jar().write(to: tmp.appendingPathComponent("local/offline.jar"))
+        let polls = Counter(), plays = Counter(), details = Counter()
+        let host = LocalJarHost(directory: tmp.appendingPathComponent("jar"), prepareActivity: true) { raw in
+            let input = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+            guard let params = input["params"] as? [String: Any] else { return #"{"result":{}}"# }
+            if params["_warm"] != nil { return #"{"result":{}}"# }
+            if let window = params["spiderUI"] as? [String: Any] {
+                XCTAssertEqual(window["kind"] as? String, "poll")
+                polls.add()
+                return #"{"result":{"ui":{},"notices":[]}}"#
+            }
+            if let id = params["ids"] as? String {
+                details.add()
+                let line = id == "plain" ? "普通" : "夸克原画"
+                return #"{"result":{"list":[{"vod_id":"\#(id)","vod_name":"测试","vod_play_from":"\#(line)","vod_play_url":"第一集$abc"}]}}"#
+            }
+            XCTAssertEqual(params["play"] as? String, "abc")
+            plays.add()
+            return #"{"result":{"parse":0,"url":"https://v.example/episode.m3u8"}}"#
+        }
+        let local = makeEngine(jarHost: host)
+        defer {
+            local.shutdown()
+            LocalJarAuthorization.setAllowed(false, for: repoID, config: config)
+        }
+        LocalJarAuthorization.setAllowed(true, for: repoID, config: config)
+        local.setRepos([RepoRuntime(repoID, "离线", config, trusted: true, allowPrivate: false, local: true)], active: repoID)
+        _ = try await local.detail(uid, "plain", preparePlayback: true)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(polls.value, 0)
+        _ = try await local.detail(uid, "cancelled", preparePlayback: true)
+        local.discardPendingActivity(uid)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(polls.value, 0)
+        let detail = try await local.detail(uid, "quark", preparePlayback: true)
+        for _ in 0..<150 where polls.value == 0 { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(polls.value, 1)
+        XCTAssertEqual(plays.value, 0)
+        let episode = try XCTUnwrap(detail.lines.first?.episodes.first)
+        _ = try await local.resolve(uid, episode)
+        XCTAssertEqual(plays.value, 1)
+        XCTAssertEqual(polls.value, 1)
+        XCTAssertEqual(details.value, 3)
+        XCTAssertTrue(TVBoxStub.seen.isEmpty)
     }
 
     @MainActor func testSelectedCachedJarWarmsOnlyOnceBeforeDetail() async throws {

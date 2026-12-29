@@ -25,23 +25,33 @@ enum SpiderClock {
     }
 }
 
+private enum SpiderOrder { case regular, priority, ifIdle }
+
 /// The thread a spider lives on: started with its first job, ends when closed.
 private final class SpiderThread {
     private let cond = NSCondition()
     private let name: String
     private let stack: Int
-    private var jobs: [(run: () -> Void, abort: () -> Void)] = []
+    private var jobs: [(order: SpiderOrder, run: () -> Void, abort: () -> Void)] = []
+    private var executing = false
     private var started = false
     private var closed = false
 
     init(name: String, stack: Int) { self.name = name; self.stack = stack }
 
-    /// False once the thread is closed.
-    func submit(_ run: @escaping () -> Void, abort: @escaping () -> Void) -> Bool {
+    var waiterCount: Int { cond.lock(); defer { cond.unlock() }; return jobs.count }
+
+    /// Only reorder pending work. The job already removed by loop() always runs to completion.
+    func submit(_ run: @escaping () -> Void, order: SpiderOrder = .regular, abort: @escaping () -> Void) -> Bool {
         cond.lock()
         defer { cond.unlock() }
         if closed { return false }
-        jobs.append((run, abort))
+        if order == .ifIdle, executing || !jobs.isEmpty { return false }
+        if order == .priority, let first = jobs.firstIndex(where: { $0.order == .regular }) {
+            jobs.insert((order, run, abort), at: first)
+        } else {
+            jobs.append((order, run, abort))
+        }
         if !started {
             started = true
             let t = Thread { self.loop() }
@@ -68,7 +78,7 @@ private final class SpiderThread {
         closed = true
         let left = jobs
         jobs = []
-        if let last, started { jobs.append((last, {})) }
+        if let last, started { jobs.append((.regular, last, {})) }
         cond.signal()
         cond.unlock()
         left.forEach { $0.abort() }
@@ -77,11 +87,15 @@ private final class SpiderThread {
     private func loop() {
         while true {
             cond.lock()
+            executing = false
             while jobs.isEmpty && !closed { cond.wait() }
             if jobs.isEmpty { cond.unlock(); return }
             let job = jobs.removeFirst()
+            // An idle job is always first. Drop it if real work arrived before the thread woke.
+            let skip = job.order == .ifIdle && !jobs.isEmpty
+            executing = true
             cond.unlock()
-            autoreleasepool { job.run() }
+            autoreleasepool { if skip { job.abort() } else { job.run() } }
         }
     }
 }
@@ -130,6 +144,7 @@ final class SpiderSession {
     var dead: Bool { locked { isDead } }
     var ready: Bool { locked { spiderRef != nil } }
     var busy: Bool { locked { inFlight > 0 } }
+    var waiterCount: Int { thread.waiterCount }
     var lastUsed: Date { locked { used } }
     private var spider: Spider? { locked { spiderRef } }
 
@@ -167,17 +182,35 @@ final class SpiderSession {
     }
 
     /// Creates / initialises the spider ahead of the first real call.
-    func warm() async throws {
+    func warm(priority: Bool = false) async throws {
         locked { waiting += 1 }
         defer { locked { waiting -= 1 } }
-        try await run(initTimeoutMs, "初始化", shared: true) { _ in }
+        try await run(initTimeoutMs, "初始化", shared: true, order: kind == .jar && priority ? .priority : .regular) { _ in }
     }
 
-    func call<T>(_ timeoutMs: Int, _ what: String, _ block: @escaping (Spider) throws -> T) async throws -> T {
+    func call<T>(_ timeoutMs: Int, _ what: String, priority: Bool = false, _ block: @escaping (Spider) throws -> T) async throws -> T {
         locked { inFlight += 1 }
         defer { locked { used = Date(); inFlight -= 1 } }
-        if !ready { try await warm() }
-        return try await run(timeoutMs, what, block)
+        if !ready { try await warm(priority: priority) }
+        return try await run(timeoutMs, what, order: kind == .jar && priority ? .priority : .regular, block)
+    }
+
+    /// Speculative work must neither open a site nor wait behind an actual request.
+    func callIfIdle(_ timeoutMs: Int, _ what: String, _ block: @escaping (Spider) throws -> Void) async throws {
+        guard kind == .jar, locked({
+            guard !isDead, spiderRef != nil, waiting == 0, inFlight == 0 else { return false }
+            inFlight += 1
+            return true
+        }) else { return }
+        defer { locked { inFlight -= 1 } }
+        do {
+            try await run(timeoutMs, what, order: .ifIdle) { [self] spider in
+                guard locked({ !isDead && waiting == 0 && inFlight == 1 }) else { return }
+                try block(spider)
+            }
+        } catch is SpiderStopped {
+            // The worker was still unwinding, closed, or a real request won the race.
+        }
     }
 
     /// The same for callers that own a thread (the loopback server).
@@ -203,12 +236,13 @@ final class SpiderSession {
     }
 
     /// `shared`: the initialisation, which a cancelled caller leaves running while others wait for it.
-    private func run<T>(_ timeoutMs: Int, _ what: String, shared: Bool = false, _ block: @escaping (Spider) throws -> T) async throws -> T {
+    private func run<T>(_ timeoutMs: Int, _ what: String, shared: Bool = false, order: SpiderOrder = .regular,
+                        _ block: @escaping (Spider) throws -> T) async throws -> T {
         let call = Call<T>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<T, Error>) in
                 call.deliver { cont.resume(with: $0) }
-                if Task.isCancelled { _ = call.resolve(.failure(CancellationError())) } else { start(call, timeoutMs, what, block) }
+                if Task.isCancelled { _ = call.resolve(.failure(CancellationError())) } else { start(call, timeoutMs, what, order: order, block) }
             }
         } onCancel: {
             let needed = shared && self.locked { self.waiting > 1 }
@@ -286,7 +320,8 @@ final class SpiderSession {
         }
     }
 
-    private func start<T>(_ call: Call<T>, _ timeoutMs: Int, _ what: String, _ block: @escaping (Spider) throws -> T) {
+    private func start<T>(_ call: Call<T>, _ timeoutMs: Int, _ what: String, order: SpiderOrder = .regular,
+                          _ block: @escaping (Spider) throws -> T) {
         if dead { _ = call.resolve(.failure(SpiderStopped("「\(name)」已停止"))); return }
         let name = self.name
         let body: () -> Void = { [self] in
@@ -304,7 +339,7 @@ final class SpiderSession {
             call.lock.lock(); call.running = false; call.lock.unlock()
             _ = call.resolve(result)
         }
-        let queued = thread.submit(body) { _ = call.resolve(.failure(SpiderStopped("「\(name)」已停止响应，请重试"))) }
+        let queued = thread.submit(body, order: order) { _ = call.resolve(.failure(SpiderStopped("「\(name)」已停止响应，请重试"))) }
         if !queued { _ = call.resolve(.failure(SpiderStopped("「\(name)」已停止"))) }
     }
 

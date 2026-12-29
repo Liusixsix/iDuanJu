@@ -52,6 +52,28 @@ final class JarArchive {
     }
 
     func resolve(_ raw: String, http: TVBoxHttp, tag: AnyObject, timeoutMs: Int) throws -> URL {
+        try resolvePlugin(raw, http: http, tag: tag, timeoutMs: timeoutMs).file
+    }
+
+    struct Plugin {
+        let file: URL
+        let sharedRuntime: Bool
+
+        init(_ file: URL, verified bytes: Data) {
+            self.file = file
+            // Match InProcessHost.shareable using only the already-read ZIP directory.
+            // A marker in a comment may conservatively count as a private session.
+            sharedRuntime = bytes.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
+                guard let directory = JarArchive.zipDirectory(b) else { return false }
+                let names = (bytes.startIndex + directory.start)..<(bytes.startIndex + directory.end)
+                return ["assets/ftyguard_v8.so", "assets/ftyguard-v8.so"].allSatisfy {
+                    bytes.range(of: Data($0.utf8), in: names) == nil
+                }
+            }
+        }
+    }
+
+    func resolvePlugin(_ raw: String, http: TVBoxHttp, tag: AnyObject, timeoutMs: Int) throws -> Plugin {
         let ref = SpiderRef.parse(raw)
         guard !ref.isEmpty else { throw TVBoxError("配置没有给出 JAR 地址") }
         guard !ref.image else { throw TVBoxError("本机只支持普通 JAR 文件") }
@@ -87,7 +109,7 @@ final class JarArchive {
         _ = try remaining(job)
         if local, try matchesValidatedImport(hash, file, bytes, job) {
             _ = try remaining(job)
-            return file
+            return Plugin(file, verified: bytes)
         }
         try Self.validate(bytes) { _ = try self.remaining(job) }
         _ = try remaining(job)
@@ -106,7 +128,7 @@ final class JarArchive {
             if validatedImports.count > 16 { validatedImports.removeFirst() }
             condition.unlock()
         }
-        return file
+        return Plugin(file, verified: bytes)
     }
 
     /// A trusted digest alone says nothing about the current cache file. Compare
@@ -182,7 +204,7 @@ final class JarArchive {
         return directory.appendingPathComponent(key + ".index")
     }
 
-    private func cached(_ index: URL, _ expected: String) -> URL? {
+    private func cached(_ index: URL, _ expected: String) -> Plugin? {
         guard let info = try? index.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]),
               info.isRegularFile == true, info.fileSize == 64, let date = info.contentModificationDate,
               (0..<Self.freshness).contains(-date.timeIntervalSinceNow),
@@ -193,7 +215,19 @@ final class JarArchive {
               attrs.isRegularFile == true, let size = attrs.fileSize, size <= Self.maxBytes,
               let bytes = try? Data(contentsOf: file), Self.digest(bytes) == hash,
               expected.isEmpty || Self.md5(bytes) == expected else { return nil }
-        return file
+        return Plugin(file, verified: bytes)
+    }
+
+    private static func zipDirectory(_ b: UnsafeRawBufferPointer) -> (start: Int, end: Int, count: Int)? {
+        guard b.count >= 22 else { return nil }
+        func u16(_ offset: Int) -> Int { Int(b[offset]) | (Int(b[offset + 1]) << 8) }
+        func u32(_ offset: Int) -> Int { u16(offset) | (u16(offset + 2) << 16) }
+        let range = stride(from: b.count - 22, through: max(0, b.count - 65_557), by: -1)
+        guard let end = range.first(where: { u32($0) == 0x06054b50 && $0 + 22 + u16($0 + 20) == b.count }) else { return nil }
+        let count = u16(end + 10), start = u32(end + 16)
+        guard u32(end + 4) == 0, count == u16(end + 8), (1...32_768).contains(count),
+              start + u32(end + 12) == end else { return nil }
+        return (start, end, count)
     }
 
     /// Read an ordinary, single-disk ZIP in memory. Never unpack entries onto the filesystem.
@@ -204,11 +238,7 @@ final class JarArchive {
         try data.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
             func u16(_ offset: Int) -> Int { Int(b[offset]) | (Int(b[offset + 1]) << 8) }
             func u32(_ offset: Int) -> Int { u16(offset) | (u16(offset + 2) << 16) }
-            let range = stride(from: b.count - 22, through: max(0, b.count - 65_557), by: -1)
-            guard let end = range.first(where: { u32($0) == 0x06054b50 && $0 + 22 + u16($0 + 20) == b.count }) else { throw bad }
-            let count = u16(end + 10), start = u32(end + 16)
-            guard u32(end + 4) == 0, count == u16(end + 8), (1...32_768).contains(count),
-                  start + u32(end + 12) == end else { throw bad }
+            guard let (start, end, count) = zipDirectory(b) else { throw bad }
             var offset = start, expanded = 0, found = false
             var seen = Set<String>()
             for _ in 0..<count {

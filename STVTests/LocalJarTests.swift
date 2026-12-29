@@ -45,6 +45,129 @@ final class LocalJarTests: XCTestCase {
         try LocalJarAuthorization.verify(repo, source: config.spider, file: b)
     }
 
+    func testWarmthFollowsSharedRuntimeOrPrivateSessionAndReopensOnlyOnce() throws {
+        // Add a zero-length entry to the inert class fixture. Both local offsets
+        // and directory lengths fit in one byte for these two tiny entries.
+        func standalone(_ name: String) -> Data {
+            let first = JarFixture.jar(), second = JarFixture.jar(name, payload: [])
+            let a = Int(first[first.count - 6]), b = Int(second[second.count - 6])
+            var zip = first.prefix(a) + second.prefix(b)
+            zip += first[a..<(first.count - 22)]
+            let secondDirectory = zip.count
+            zip += second[b..<(second.count - 22)]
+            zip[secondDirectory + 42] = UInt8(a)
+            let size = zip.count - a - b
+            zip += Data([80, 75, 5, 6, 0, 0, 0, 0, 2, 0, 2, 0, UInt8(size), 0, 0, 0, UInt8(a + b), 0, 0, 0, 0, 0])
+            return zip
+        }
+        for marker in ["", "assets/ftyguard_v8.so", "assets/ftyguard-v8.so"] {
+            let bytes = marker.isEmpty ? JarFixture.jar() : standalone(marker)
+            LocalJarAuthorization.setAllowed(true, for: id, config: config)
+            let http = JarFixture.Stub { _ in bytes }
+            var starts = 0
+            let host = LocalJarHost(directory: directory.appendingPathComponent(UUID().uuidString)) { raw in
+                let input = try XCTUnwrap(LenientJson.objectOrNull(raw))
+                let params = try XCTUnwrap(input.optJSONObject("params"))
+                XCTAssertEqual(params.keys, ["_warm"])
+                XCTAssertEqual(params["_warm"] as? Bool, true)
+                starts += 1
+                return #"{"result":{}}"#
+            }
+            let spiders = try ["a", "b", "c"].map { uid -> LocalJarSpider in
+                let spider = try LocalJarSpider(host, repo, site, config.spider, http, uid, { 9978 })
+                try spider.start(ext: site.ext)
+                return spider
+            }
+            try spiders[1].prepareIfEvicted()
+            XCTAssertEqual(starts, 3)
+            try spiders[0].prepareIfEvicted()
+            try spiders[0].prepareIfEvicted()
+            let expected = marker.isEmpty ? 3 : 4
+            XCTAssertEqual(starts, expected)
+            host.forgetWarmth()
+            try spiders[1].prepareIfEvicted()
+            try spiders[0].prepareIfEvicted()
+            XCTAssertEqual(starts, expected + 2, "Reopening a sibling cannot restore an old session")
+            XCTAssertEqual(http.requests.count, 1)
+        }
+    }
+
+    func testEarlyPollNeedsLatestDetailWarmRuntimeAndCurrentAccount() throws {
+        struct Empty: JarQuarkVault.Storage {
+            func read(_ scope: JarQuarkVault.Scope) -> Data? { nil }
+            func write(_ data: Data, to scope: JarQuarkVault.Scope) { XCTFail() }
+            func remove(_ scope: JarQuarkVault.Scope) {}
+            func jars(_ service: String) -> [String] { [] }
+        }
+        LocalJarAuthorization.setAllowed(true, for: id, config: config)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        defer { defaults.removePersistentDomain(forName: id) }
+        let vault = JarQuarkVault(storage: Empty(), defaults: defaults)
+        var jar = ""
+        let host = LocalJarHost(directory: directory, vault: vault, prepareActivity: true) { raw in
+            let input = try XCTUnwrap(LenientJson.objectOrNull(raw))
+            jar = URL(fileURLWithPath: input.string("jar")).deletingPathExtension().lastPathComponent
+            let params = try XCTUnwrap(input.optJSONObject("params"))
+            if params.has("_warm") { return #"{"result":{}}"# }
+            XCTAssertEqual(params.keys, ["ids"], "Should not poll or play")
+            if params.string("ids") == "fail" { return #"{"error":"failed"}"# }
+            return #"{"result":{"list":[{"vod_play_from":"夸克","vod_play_url":"第一集$abc"}]}}"#
+        }
+        let spider = try XCTUnwrap(make(host, JarFixture.Stub { _ in JarFixture.jar() }) as? LocalJarSpider)
+        try spider.start(ext: "")
+        try spider.preparePlaybackIfNeeded(detail: "a")
+        _ = try spider.detailContent(ids: ["a"])
+        _ = try spider.detailContent(ids: ["b"])
+        try spider.preparePlaybackIfNeeded(detail: "a")
+        XCTAssertThrowsError(try spider.detailContent(ids: ["fail"]))
+        try spider.preparePlaybackIfNeeded(detail: "b")
+        _ = try spider.detailContent(ids: ["b"])
+        JarQuarkSession.invalidate(id)
+        try spider.preparePlaybackIfNeeded(detail: "b")
+        _ = try spider.detailContent(ids: ["c"])
+        host.forgetWarmth()
+        try spider.preparePlaybackIfNeeded(detail: "c")
+        try spider.prepareIfEvicted()
+        try spider.preparePlaybackIfNeeded(detail: "c")
+        _ = try spider.detailContent(ids: ["d"])
+        try vault.logout(.init(repoID: id, jar: jar))
+        try spider.preparePlaybackIfNeeded(detail: "d")
+        LocalJarAuthorization.setAllowed(false, for: id, config: config)
+        XCTAssertThrowsError(try spider.preparePlaybackIfNeeded(detail: "d"))
+        XCTAssertThrowsError(try spider.prepareIfEvicted())
+    }
+
+    func testFailedEarlyPollRetriesOnPlayAndOnlyReusesSuccessfulActivity() throws {
+        LocalJarAuthorization.setAllowed(true, for: id, config: config)
+        var polls = 0, plays = 0
+        let host = LocalJarHost(directory: directory, prepareActivity: true) { raw in
+            let params = try XCTUnwrap(LenientJson.objectOrNull(raw)?.optJSONObject("params"))
+            if params.has("_warm") { return #"{"result":{}}"# }
+            if params.has("ids") { return #"{"result":{"list":[{"vod_play_from":"夸克","vod_play_url":"第一集$abc"}]}}"# }
+            if let ui = params.optJSONObject("spiderUI") {
+                XCTAssertEqual(ui.string("kind"), "poll")
+                polls += 1
+                return polls == 1 ? #"{"error":"failed"}"# : #"{"result":{"ui":{},"notices":[]}}"#
+            }
+            XCTAssertEqual(params.string("play"), "abc")
+            plays += 1
+            return #"{"result":{"url":"https://example.invalid/1.m3u8"}}"#
+        }
+        let spider = try XCTUnwrap(make(host, JarFixture.Stub { _ in JarFixture.jar() }) as? LocalJarSpider)
+        try spider.start(ext: "")
+        _ = try spider.detailContent(ids: ["a"])
+        XCTAssertThrowsError(try spider.preparePlaybackIfNeeded(detail: "a"))
+        try spider.preparePlaybackIfNeeded(detail: "a")
+        XCTAssertEqual(polls, 1)
+        XCTAssertEqual(plays, 0)
+        for _ in 0..<2 { _ = try spider.play(flag: "夸克", id: "abc", detail: "a") }
+        XCTAssertEqual(polls, 2)
+        XCTAssertEqual(plays, 2)
+        host.forgetWarmth()
+        _ = try spider.play(flag: "夸克", id: "abc", detail: "a")
+        XCTAssertEqual(polls, 3)
+    }
+
     func testHostProtocolWithInertArchive() throws {
         LocalJarAuthorization.setAllowed(true, for: id, config: config)
         var requests = [[String: Any]]()

@@ -35,7 +35,15 @@ final class LocalJarSpider: Spider {
     private var stopped = false
     private var current: String?
     private var login: JarLoginWatch?
-    private var preparedActivity = false
+    private var sharedRuntime = false
+    private var generation: UUID?
+    private struct ActivityStamp: Equatable {
+        let generation: UUID
+        let account: JarQuarkVault.Version
+        let revision: UInt64
+    }
+    private var detailActivity: ActivityStamp?
+    private var preparedActivity: ActivityStamp?
     private var scope: JarQuarkVault.Scope?
     private var bound: JarQuarkVault.Version?
     private var originalSession = ""
@@ -69,7 +77,9 @@ final class LocalJarSpider: Spider {
         let begin = ProcessInfo.processInfo.systemUptime
         let jar: URL
         do {
-            jar = try host.archive.resolve(source, http: http, tag: tag, timeoutMs: LocalJarOperation.downloadMs)
+            let plugin = try host.archive.resolvePlugin(source, http: http, tag: tag, timeoutMs: LocalJarOperation.downloadMs)
+            jar = plugin.file
+            sharedRuntime = plugin.sharedRuntime
             JarTiming.record(.archive, since: begin)
         } catch {
             JarTiming.record(.archive, since: begin, success: false)
@@ -101,6 +111,21 @@ final class LocalJarSpider: Spider {
         version.revision == 0 ? originalSession : LocalJarAuthorization.digest(originalSession + ":\(version.revision)")
     }
 
+    /// Only for a manually chosen, already started spider. The archive, identity
+    /// and grant are those of the existing session. Never request a page here.
+    func prepareIfEvicted() throws {
+        try check()
+        guard let scope, let generation else { return }
+        if bound == host.vault.version(scope), host.isWarm(generation) { return }
+        _ = try call(["_warm": true], seconds: LocalJarOperation.initialize.seconds(site))
+    }
+
+    private func activityStamp() -> ActivityStamp? {
+        guard let generation, let scope, let bound, bound == host.vault.version(scope),
+              host.isWarm(generation) else { return nil }
+        return ActivityStamp(generation: generation, account: bound, revision: JarQuarkSession.revision(for: repo.id))
+    }
+
     private func check() throws {
         lock.lock()
         let cancelled = stopped
@@ -110,17 +135,19 @@ final class LocalJarSpider: Spider {
     }
 
     private func call(_ params: [String: Any], seconds: Int? = nil, episode: JarQuark.Episode? = nil,
-                      continuation: Bool = false) throws -> String {
+                      continuation: Bool = false, preparing: ActivityStamp? = nil) throws -> String {
         guard let scope else { throw TVBoxError("JAR 尚未初始化") }
         try check()
         let vault = host.vault
         let version = vault.version(scope)
         guard bound?.profile == version.profile else { throw CancellationError() }
+        if let preparing, preparing.account != version || activityStamp() != preparing { throw CancellationError() }
         // JavaHost imports accounts when a source opens. Refresh a previously
         // opened sibling without restarting the VM or reconverting the JAR.
         if !continuation, version != bound {
             base["session"] = sessionID(version)
-            preparedActivity = false
+            detailActivity = nil
+            preparedActivity = nil
             bound = version
         }
         let id = UUID().uuidString
@@ -134,6 +161,7 @@ final class LocalJarSpider: Spider {
         let stage: JarTiming.Stage?
         if isDetail { stage = .details }
         else if params["play"] != nil { stage = .playback }
+        else if (params["spiderUI"] as? [String: Any])?["kind"] as? String == "poll" { stage = .activity }
         else if params["_warm"] != nil { stage = .initialize }
         else if params.isEmpty { stage = .home }
         else if params["t"] != nil { stage = .category }
@@ -189,12 +217,15 @@ final class LocalJarSpider: Spider {
                 return try host.request(input) {
                     try self.check()
                     guard vault.version(scope).profile == version.profile else { throw CancellationError() }
+                    if let preparing, self.activityStamp() != preparing { throw CancellationError() }
                 }
             }
             // Existing proxy handles and open settings windows belong to their
             // original native session. Never re-import an account per video segment.
             let value = try continuation ? invoke(nil) : vault.withAccount(scope, version: version, invoke)
             if let reason = watch?.reason { throw TVBoxError(reason) }
+            let key = sharedRuntime ? "runtime" : "session"
+            if let identity = input[key] as? String { generation = host.recordUse(key + ":" + identity) }
             success = true
             response = value
             return value
@@ -258,9 +289,33 @@ final class LocalJarSpider: Spider {
     }
 
     func detailContent(ids: [String]) throws -> String {
+        detailActivity = nil
+        let revision = JarQuarkSession.revision(for: repo.id)
         let text = try call(["ids": ids.joined(separator: ",")])
         detailID = ids.first ?? ""
+        if host.prepareActivity, ids.count == 1, !detailID.isEmpty, !text.isEmpty,
+           let stamp = activityStamp(), stamp.revision == revision { detailActivity = stamp }
         return text
+    }
+
+    /// The engine calls this only for a mapped, playable detail. It may have
+    /// been a cache hit, so recheck the last native detail before touching Java.
+    func preparePlaybackIfNeeded(detail: String) throws {
+        try check()
+        guard host.prepareActivity, detail == detailID, let stamp = detailActivity,
+              preparedActivity != stamp, activityStamp() == stamp else { return }
+        detailActivity = nil
+        try pollActivity(preparing: stamp)
+    }
+
+    private func pollActivity(preparing: ActivityStamp? = nil) throws {
+        // Read only. Never open a link, click, invoke an action or request media.
+        preparedActivity = nil
+        let revision = JarQuarkSession.revision(for: repo.id)
+        let answer = try call(["spiderUI": ["kind": "poll"]], seconds: 6, preparing: preparing)
+        guard let root = LenientJson.objectOrNull(answer), root["ui"] is JSONObject,
+              let stamp = activityStamp(), stamp.revision == revision else { return }
+        preparedActivity = stamp
     }
 
     func playerContent(flag: String, id: String, vipFlags: [String]) throws -> String {
@@ -268,11 +323,9 @@ final class LocalJarSpider: Spider {
     }
 
     func play(flag: String, id: String, detail: String, episodeIndex: Int? = nil) throws -> String {
-        // A read-only state poll asks JavaHost to create its emulated Activity.
-        // No arbitrary action, link or click is dispatched on the user's behalf.
-        if host === LocalJarHost.shared, let scope, !preparedActivity || bound != host.vault.version(scope) {
-            _ = try? call(["spiderUI": ["kind": "poll"]], seconds: 6)
-            preparedActivity = true
+        detailActivity = nil
+        if host.prepareActivity, preparedActivity == nil || preparedActivity != activityStamp() {
+            try? pollActivity()
             try check()
         }
         let episode = episodeIndex.map { JarQuark.Episode(site: uid, detail: detail, index: $0) }
