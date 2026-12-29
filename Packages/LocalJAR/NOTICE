@@ -1,0 +1,46 @@
+i短剧定制版引入的本机 JAR 运行时
+
+TvboxAppleRuntime.h 和 TvboxAppleRuntime.m 来自 oilycn/Gnoix-TvboxRuntimePlugin，保留上游原文。
+https://github.com/oilycn/Gnoix-TvboxRuntimePlugin/tree/30b8f1c65d784aab168271ba7cf9c0fe3bd32e23
+SPDX-License-Identifier: GPL-3.0-only
+
+预编译的 OpenJDK Zero 和 JavaHost 来自该仓库发布的 AppleRuntime-ios.tar.gz。
+https://github.com/oilycn/Gnoix-TvboxRuntimePlugin/releases/tag/v1.0.0
+上游构建源码 https://github.com/jo32/tvbox-silicon/tree/beefb974eec94ee35a9d022a816b9bad8edf4d15
+JavaHost 所附 Java 依赖保留在原始 JAR 中，各组件的许可信息以各自的 META-INF 和上游声明为准。
+本项目直接在应用进程中使用上述运行时。以下节选自上游 NOTICE，限本模块引入的组件。
+
+## 上游依赖
+
+1. **jo32/tvbox-silicon**（固定提交 `beefb974eec94ee35a9d022a816b9bad8edf4d15`）
+   - 许可：GPL-3.0
+   - 用途：`AppleRuntime.m` 原生启动桥接设计、OpenJDK Zero / native bindings 构建脚本与 `JavaHost` 源码。
+   - 本仓库中的 `Sources/Native/TvboxAppleRuntime.m` 基于上游 `Runtime/AppleRuntime/Native/AppleRuntime.m` 适配修改，用于与 Gnoix 宿主共存（移除 `atexit` 强制 `abort` 钩子、避免劫持全局 `stderr`、下调堆上限并增加运行态查询接口）。
+
+2. **openjdk/mobile**（由 `tvbox-silicon` 固定提交 `c1ed06aaef34c8dccf71e236d1ffa20918a77cfb`）
+   - 许可：GPLv2 with Classpath Exception
+   - 用途：iOS arm64 Zero 解释器 JVM 静态库与精简 `lib/modules` 运行时镜像。
+
+3. **unidbg**（`zhkl0228/unidbg`，提交 `c4ced05858a7878f3c68f6df465ae02fa59f6759`）
+   - 许可：Apache-2.0
+   - 用途：ARM64 native guard 模拟框架及其 Unicorn JNI 绑定。
+
+4. **Unicorn Engine (TCI)**（通过 `tvbox-silicon` 构建脚本拉取并应用 `unicorn-apple.patch`）
+   - 许可：GPL-2.0
+   - 用途：无 JIT 的指令集解释模拟。
+
+5. **Capstone Engine**（`zhkl0228/capstone`，提交 `aecd7d0b2bee96643f7ed2c100399afde6d44bce`）
+   - 许可：BSD-3-Clause
+   - 用途：反汇编绑定。
+
+6. **Keystone Engine**（`keystone-engine/keystone`，提交 `0d9567f08c0c23e8f604b2cad3d49450c93cfb40`）
+   - 许可：GPL-2.0
+   - 用途：汇编器静态库绑定。
+
+7. **JNA (Java Native Access)**（提交 `8230fd9c023246e331601690a2afb82f37e6d4b6`）
+   - 许可：LGPL-2.1-or-later OR Apache-2.0
+   - 用途：Java 到静态原生符号的映射调度。
+
+8. **libffi 3.4.8**
+   - 许可：MIT
+   - 用途：OpenJDK Zero 与 JNA 所需的外部函数调用接口。

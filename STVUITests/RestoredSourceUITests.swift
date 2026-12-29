@@ -32,5 +32,13 @@ extension PluginUITests {
         XCTAssertTrue(el("tvbox.config").exists)
         tap(el("tvbox.mode.直播"))
         XCTAssertTrue(el("tvbox.channel.1").waitForExistence(timeout: 15))
+        tap(el("tvbox.config"))
+        let status = el("tvbox.jar.status")
+        for _ in 0..<6 {
+            if status.waitForExistence(timeout: 1) { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(status.waitForExistence(timeout: 3))
+        XCTAssertFalse(el("tvbox.bridge").exists)
     }
 }

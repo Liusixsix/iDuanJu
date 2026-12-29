@@ -191,7 +191,8 @@ struct TVBoxParseSheet: View {
         switch p.type {
         case 0: return "网页嗅探"
         case 1: return "JSON"
-        case 2, 3: return "JAR 扩展（经桥接）"
+        case 2, 3:
+            return "独立 JAR 解析 · 本机引擎暂不支持"
         default: return "超级解析"
         }
     }
@@ -211,87 +212,39 @@ struct TVBoxDohSheet: View {
     }
 }
 
-// MARK: - JAR bridge
-
-/// JAR 桥接: JAR sites run on a paired Android device in the same local network.
-struct TVBoxBridgeSection: View {
-    @ObservedObject private var status = BridgeClient.shared.status
-    @State private var address = ""
-    @State private var code = ""
-    @State private var pairing = false
-    @State private var error: String?
-    @State private var unpairing = false
-
-    private static let clock: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f
-    }()
+/// Keep the local runtime status separate from permission to run this subscription's code.
+struct TVBoxJarSection: View {
+    let repo: TVBoxRepo?
+    @Binding var authorizing: TVBoxRepo?
 
     var body: some View {
-        DSSection("JAR 桥接", footer: "JAR 站点及类型 2、3 的解析需要同一局域网内兼容 TVBox 桥接的安卓端。此项目自官方 1.0.34 起已移除安卓服务端。仅与可信设备配对，填写其地址和 12 位配对码。", separatorInset: 58) {
-            if status.paired && !pairing {
-                device
-                DSRow("解除配对", icon: "minus.circle", role: .destructive) { unpairing = true }.accessibilityIdentifier("tvbox.bridge.unpair")
-            } else {
-                form
+        let available = LocalJarHost.isAvailable
+        DSSection("本机 JAR 引擎", footer: footer, separatorInset: 58) {
+            DSRow(title: "引擎状态", icon: "cpu", subtitle: LocalJarHost.statusText) {
+                DSStatus(text: available ? "可用" : "不可用", tone: available ? .ok : .warn)
+            }
+            .accessibilityIdentifier("tvbox.jar.status")
+            if let repo, repo.hasJar {
+                DSToggleRow("允许此配置运行 JAR", isOn: Binding(
+                    get: { repo.jarAllowed },
+                    set: { on in
+                        if on { authorizing = repo }
+                        else { TVBoxStore.shared.setJarAllowed(repo, false) }
+                    }
+                ), icon: "lock.shield", subtitle: repo.trusted ? "仅限本机，可随时关闭" : "请先信任当前配置")
+                .disabled(!repo.jarAllowed && (!repo.trusted || !available))
+                .accessibilityIdentifier("tvbox.jar.allow")
             }
         }
-        .dsConfirm("解除配对？", isPresented: $unpairing, message: "JAR 站点会停止工作，之后可以重新配对。", confirm: "解除") { BridgeClient.shared.unpair() }
-        .task { if status.state == .unknown { await BridgeClient.shared.refresh() } }
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("tvbox.bridge")
+        .accessibilityIdentifier("tvbox.jar")
     }
 
-    private var device: some View {
-        HStack(spacing: 12) {
-            IconWell(systemName: "personalhotspot", size: 32, corner: 10, tint: offline ? STVTheme.accentWarm : STVTheme.accent, ground: offline ? STVTheme.warmSoft : STVTheme.accentSoft)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(status.address).dsFont(16, .medium).foregroundStyle(STVTheme.text).lineLimit(1).minimumScaleFactor(0.8)
-                Text(detail).dsFont(12, relativeTo: .caption).foregroundStyle(offline ? STVTheme.accentWarm : STVTheme.secondary).lineLimit(3)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if status.state == .checking { DSSpinner(size: 16) }
-            else {
-                Button { Task { await BridgeClient.shared.refresh() } } label: { MiniButtonLabel(title: "检测") }.buttonStyle(PressScale()).accessibilityIdentifier("tvbox.bridge.check")
-            }
+    private var footer: String {
+        guard LocalJarHost.isAvailable else { return LocalJarHost.unavailableReason }
+        if repo?.hasJar == true {
+            return "JAR 可使用本应用的权限。只授权来源可靠的配置。部分依赖特定系统组件的站点可能无法运行。"
         }
-        .dsRow()
-    }
-
-    private var offline: Bool { if case .offline = status.state { return true } else { return false } }
-    private var detail: String {
-        guard let seen = status.lastSeen, status.state != .online else { return status.text }
-        return "\(status.text) · 上次连接 \(Self.clock.string(from: seen))"
-    }
-
-    private var form: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            DSTextField("安卓设备地址，如 192.168.1.2:\(BridgeClient.defaultPort)", text: $address, icon: "network", id: "tvbox.bridge.address")
-                .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.numbersAndPunctuation)
-            DSTextField("\(BridgeClient.codeLength) 位配对码", text: $code, icon: "key", mono: true, id: "tvbox.bridge.code")
-                .textInputAutocapitalization(.characters).autocorrectionDisabled().keyboardType(.asciiCapable)
-            if let error { Text(error).dsFont(13, relativeTo: .footnote).foregroundStyle(STVTheme.accentWarm).accessibilityIdentifier("tvbox.bridge.error") }
-            SheetAction(title: "配对", busy: pairing, enabled: ready, id: "tvbox.bridge.pair", action: pair)
-        }
-        .dsRow(vertical: 14)
-        .compatOnChange(of: address) { error = nil }
-        .compatOnChange(of: code) { error = nil }
-    }
-
-    private var ready: Bool { !address.trimmed.isEmpty && BridgeClient.normalizeCode(code).count == BridgeClient.codeLength }
-
-    private func pair() {
-        DS.endEditing()
-        pairing = true
-        error = nil
-        Task {
-            do {
-                try await BridgeClient.shared.pair(address: address, code: code)
-                address = ""
-                code = ""
-            } catch { self.error = tvboxErrorText(error) }
-            pairing = false
-        }
+        return "当前没有 JAR 点播站点。导入后需要单独授权才能在本机运行。"
     }
 }

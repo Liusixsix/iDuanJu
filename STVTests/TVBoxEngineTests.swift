@@ -626,22 +626,22 @@ final class TVBoxEngineTests: XCTestCase {
     func testPlaybackAddressesFollowTheLanPolicy() async throws {
         let inside = ["http://192.168.1.1:4022/udp/239.0.0.1:5140", "http://10.0.0.1/", "rtp://239.1.1.1:5140", "udp://@239.0.0.1:1234", "rtsp://10.0.0.8/live", "http://nas.local/a.m3u8", "http://[fe80::1]/"]
         for u in inside {
-            XCTAssertEqual(LanPolicy.refusal(u, lan: false, own: 0, bridge: ""), LanPolicy.message, u)
-            XCTAssertNil(LanPolicy.refusal(u, lan: true, own: 0, bridge: ""), u)
-            XCTAssertNil(LanPolicy.refusal(u, lan: nil, own: 0, bridge: ""), u)
+            XCTAssertEqual(LanPolicy.refusal(u, lan: false, own: 0), LanPolicy.message, u)
+            XCTAssertNil(LanPolicy.refusal(u, lan: true, own: 0), u)
+            XCTAssertNil(LanPolicy.refusal(u, lan: nil, own: 0), u)
         }
-        XCTAssertNil(LanPolicy.refusal("http://192.168.1.2:9979/bridge/proxy?x", lan: false, own: 0, bridge: "192.168.1.2:9979"))
-        XCTAssertEqual(LanPolicy.refusal("http://192.168.1.2:80/x", lan: false, own: 0, bridge: "192.168.1.2:9979"), LanPolicy.message)
+        XCTAssertEqual(LanPolicy.refusal("http://192.168.1.2:9979/bridge/proxy?x", lan: false, own: 0), LanPolicy.message)
+        XCTAssertEqual(LanPolicy.refusal("http://192.168.1.2:80/x", lan: false, own: 0), LanPolicy.message)
         for lan in [true, false] {
-            XCTAssertNil(LanPolicy.refusal("http://127.0.0.1:9978/proxy?do=js", lan: lan, own: 9978, bridge: ""))
-            XCTAssertEqual(LanPolicy.refusal("http://127.0.0.1:1/x", lan: lan, own: 9978, bridge: ""), LanPolicy.device)
-            XCTAssertEqual(LanPolicy.refusal("http://0.0.0.0:9/x", lan: lan, own: 9978, bridge: ""), LanPolicy.device)
-            XCTAssertNil(LanPolicy.refusal("https://v.example/a.m3u8", lan: lan, own: 9978, bridge: ""))
+            XCTAssertNil(LanPolicy.refusal("http://127.0.0.1:9978/proxy?do=js", lan: lan, own: 9978))
+            XCTAssertEqual(LanPolicy.refusal("http://127.0.0.1:1/x", lan: lan, own: 9978), LanPolicy.device)
+            XCTAssertEqual(LanPolicy.refusal("http://0.0.0.0:9/x", lan: lan, own: 9978), LanPolicy.device)
+            XCTAssertNil(LanPolicy.refusal("https://v.example/a.m3u8", lan: lan, own: 9978))
         }
-        XCTAssertNil(LanPolicy.refusal("data:video/mp4;base64,AAAA", lan: false, own: 0, bridge: ""))
+        XCTAssertNil(LanPolicy.refusal("data:video/mp4;base64,AAAA", lan: false, own: 0))
         for u in ["file:///etc/hosts", "FILE:///etc/hosts", "/data/x.mp4", "lavf://http://192.168.1.1/a", "edl://http://127.0.0.1/a"] {
-            XCTAssertEqual(LanPolicy.refusal(u, lan: true, own: 0, bridge: ""), LanPolicy.unsupported, u)
-            XCTAssertNil(LanPolicy.refusal(u, lan: nil, own: 0, bridge: ""), u)
+            XCTAssertEqual(LanPolicy.refusal(u, lan: true, own: 0), LanPolicy.unsupported, u)
+            XCTAssertNil(LanPolicy.refusal(u, lan: nil, own: 0), u)
         }
         NetGuard.resolverOverride = { $0 == "inner.example" ? ["192.168.0.9"] : $0 == "loop.example" ? ["127.0.0.1"] : ["93.184.216.34"] }
         func refused(_ u: String, _ lan: Bool?) async -> Bool { do { try await LanPolicy.check(u, lan: lan); return false } catch { return true } }
@@ -1017,17 +1017,17 @@ final class TVBoxEngineTests: XCTestCase {
         XCTAssertEqual(engine.knownHome(uid)?.categories.map(\.id), ["2"])
     }
 
-    func testCodeSitesNeedTrustAPairedDeviceAndARuntime() async throws {
+    func testCodeSitesNeedTrustAndALocalRuntime() async throws {
         let text = #"{"spider":"https://j.example/a.jar","sites":[{"key":"a","name":"甲","type":3,"api":"csp_A","ext":"E"},{"key":"p","name":"蟒","type":3,"api":"https://p.example/a.py"},{"key":"s","name":"脚","type":3,"api":"https://p.example/a.js"},{"key":"z","name":"怪","type":9,"api":"?"}]}"#
         let u = try use(text, trusted: false)
         func fails(_ key: String) async -> String { await failure { _ = try await self.collect(self.engine.home(u[key] ?? "")) } }
         var m = await fails("a")
         XCTAssertTrue(m.contains("尚未信任"))
         try use(text, trusted: true)
-        jar.paired = false
+        jar.available = false
         m = await fails("a")
-        XCTAssertEqual(m, "JAR 站点需要配对 Android 桥接")
-        jar.paired = true
+        XCTAssertEqual(m, "此版本未包含本机 JAR 引擎")
+        jar.available = true
         engine.restart("r")
         let home = try await collect(engine.home(u["a"] ?? ""))
         XCTAssertEqual(home.last?.value.categories.map(\.id), ["E"])
@@ -1044,7 +1044,7 @@ final class TVBoxEngineTests: XCTestCase {
     func testProxyRoutesToTheSpiderFilesAndLists() async throws {
         let u = try use(#"{"spider":"https://j.example/a.jar","sites":[{"key":"a-1","name":"甲","type":3,"api":"csp_A"}]}"#)["a-1"] ?? ""
         let home = try await collect(engine.home(u))
-        XCTAssertEqual(home.last?.value.items.first?.cover, "http://127.0.0.1:9978/proxy?do=csp&siteKey=a-1&u=1")
+        XCTAssertEqual(home.last?.value.items.first?.cover, try JarProxy.localURL("proxy://do=csp&siteKey=a-1&u=1", port: 9978, siteKey: u))
         XCTAssertEqual(engine.runningPort, 9978)
         let v = try await engine.resolve(u, HGEpisode(ep: 1, vid: TVBoxId.episode("x", 0, 0), duration: 0, title: "", media: #"{"f":"f","id":"77"}"#))
         XCTAssertEqual(v.streams.first?.headers["User-Agent"], "J")
@@ -1053,7 +1053,9 @@ final class TVBoxEngineTests: XCTestCase {
         func text(_ r: ProxyReply) -> String { String(decoding: r.body, as: UTF8.self) }
         var r = await get(["do": "ck"])
         XCTAssertEqual(text(r), "ok")
-        r = await get(["do": "csp", "siteKey": "a-1", "u": "77", "range": "bytes=0-1"])
+        r = await get(["do": "csp", "siteKey": "a-1", "u": "77"])
+        XCTAssertEqual(r.code, 404)
+        r = await get(["do": "csp", "jarLocal": "1", "siteKey": u, "u": "77", "range": "bytes=0-1"])
         XCTAssertEqual(r.code, 206)
         XCTAssertEqual(text(r), "77|bytes=0-1")
         r = await get(["do": "js", "siteKey": "none"])
@@ -1369,8 +1371,13 @@ final class TVBoxEngineTests: XCTestCase {
         XCTAssertTrue(Sites.provider(.tvboxLive("0123456789ab")) is TVBoxLiveProvider)
         XCTAssertFalse(DramaSource.tvboxLive("0123456789ab").isAdult)
         XCTAssertFalse(DramaSource.tvbox("0123456789ab").isAdult)
-        XCTAssertTrue(SourceGate.shared.isVisible(DramaSource.tvbox("0123456789ab")))
-        XCTAssertTrue(SourceGate.shared.isVisible(DramaSource.tvboxLive("0123456789ab")))
+        let gate = SourceGate.shared, previous = gate.showTVBoxTab
+        defer { gate.setShowTVBoxTab(previous) }
+        for enabled in [false, true] {
+            gate.setShowTVBoxTab(enabled)
+            XCTAssertEqual(gate.isVisible(DramaSource.tvbox("0123456789ab")), enabled)
+            XCTAssertEqual(gate.isVisible(DramaSource.tvboxLive("0123456789ab")), enabled)
+        }
         XCTAssertEqual(DramaSource.tvboxLive("0123456789ab").streamSectionTitle, "线路")
     }
 
@@ -1461,7 +1468,8 @@ private final class SleepySpider: Spider {
 }
 
 private final class FakeJar: JarHost {
-    var paired = true
+    var available = true
+    var supportsParsers: Bool { available }
     let closed = Counter()
 
     final class Remote: Spider {
@@ -1485,7 +1493,8 @@ private final class FakeJar: JarHost {
         func destroy() { closed.add() }
     }
 
-    func spider(site: TVBoxSite, jar: String) throws -> Spider {
+    func spider(site: TVBoxSite, jar: String, repo: RepoRuntime, http: TVBoxHttp, uid: String, port: @escaping () -> Int) throws -> Spider {
+        guard available else { throw TVBoxError("此版本未包含本机 JAR 引擎") }
         if site.api == "csp_Broken" { throw TVBoxError("与当前版本不兼容") }
         return Remote(site, closed)
     }

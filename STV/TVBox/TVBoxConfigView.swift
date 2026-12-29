@@ -1,7 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// TVBox 配置: import, configs and depots, trust, sites and live sources of the active config, network policy, JAR bridge.
+/// TVBox 配置: import, configs and depots, trust, sites and live sources of the active config, network policy and local JAR permissions.
 struct TVBoxConfigView: View {
     @ObservedObject private var store = TVBoxStore.shared
     @ObservedObject private var gate = SourceGate.shared
@@ -19,7 +19,7 @@ struct TVBoxConfigView: View {
     @State private var picking = false
     @State private var tab: ListTab = .sites
     @State private var query = ""
-    @State private var paired = BridgeClient.shared.paired
+    @State private var authorizing: TVBoxRepo?
 
     private enum ListTab: CaseIterable { case sites, lives }
 
@@ -40,17 +40,8 @@ struct TVBoxConfigView: View {
     /// `owner`: the persisted depot the entries belong to (nested lists are not kept).
     private struct DepotPick { let depot: DepotRecord; let owner: DepotRecord; let nested: Bool }
 
-    @MainActor private static var wantsBridge = false
-    /// Opens the page at its JAR bridge section.
-    @MainActor static func openBridge() {
-        wantsBridge = true
-        Router.push(.tvboxConfig)
-    }
-
     var body: some View {
         let repo = store.activeRepo
-        // rows of JAR sites say whether a bridge is there
-        let _ = paired
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -62,21 +53,22 @@ struct TVBoxConfigView: View {
                     }
                     if let repo { active(repo) }
                     network.padding(.top, 24)
-                    TVBoxBridgeSection().padding(.top, 24).id("bridge")
+                    if repo?.hasJar != true {
+                        TVBoxJarSection(repo: repo, authorizing: $authorizing).padding(.top, 24)
+                    }
                 }
                 .padding(.top, 4).padding(.bottom, 40)
             }
             .scrollDismissesKeyboard(.immediately)
-            .task { await showBridge(proxy) }
             .tvboxShot("list") { proxy.scrollTo("tabs", anchor: .top) }
         }
         .dsNavigation("TVBox 配置")
         .animation(DS.panel, value: busy)
         .sheet(item: $panel, onDismiss: { let f = after; after = nil; f?() }) { p in content(of: p, repo) }
         .tvboxTrustDialog($asking)
+        .tvboxJarDialog($authorizing)
         .modifier(RenameDialog(repo: $renaming, name: $newName))
         .modifier(RemoveDialog(repo: $removing))
-        .onReceive(BridgeStatus.pairing) { if $0 != paired { paired = $0 } }
         .tvboxShot("menu") { if let r = store.activeRepo { panel = .menu(r) } }
         .tvboxShot("rename") { newName = store.activeRepo?.name ?? ""; renaming = store.activeRepo }
         .tvboxShot("paste") { panel = .paste }
@@ -265,13 +257,17 @@ struct TVBoxConfigView: View {
             }
         }
         .padding(.top, 24)
+        if repo.hasJar {
+            TVBoxJarSection(repo: repo, authorizing: $authorizing).padding(.top, 24)
+        }
         tabs(repo).padding(.top, 24).id("tabs")
         if tab == .sites { sites(repo) } else { lives(repo) }
     }
 
     private static func trustNote(_ repo: TVBoxRepo) -> String {
-        if PythonRuntime.isAvailable || !repo.sites.contains(where: { $0.site.kind == .py }) { return "允许运行其中的 JAR / JS / Python 站点" }
-        return "允许运行其中的 JAR / JS 站点（\(PythonRuntime.missingMessage)）"
+        let scripts = repo.hasJar ? "运行 JAR 需要单独授权，取消信任也会撤销授权" : "允许运行此配置中的脚本"
+        guard !PythonRuntime.isAvailable, repo.sites.contains(where: { $0.site.kind == .py }) else { return scripts }
+        return "\(scripts)（\(PythonRuntime.missingMessage)）"
     }
 
     private func shown(_ repo: TVBoxRepo) -> [TVBoxSiteRef] {
@@ -323,7 +319,9 @@ struct TVBoxConfigView: View {
         let first = repo.lives.first?.uid, last = repo.lives.last?.uid
         Color.clear.frame(height: 10)
         ForEach(repo.lives) { l in
-            TVBoxRow(title: l.live.name, note: l.live.url.nonEmptyOr(l.live.api.nonEmptyOr("配置内置"))) {
+            let block = l.live.kind.flatMap { repo.block($0) }
+            let note = l.live.kind == .jar ? "已授权本机运行" : l.live.url.nonEmptyOr(l.live.api.nonEmptyOr("配置内置"))
+            TVBoxRow(title: l.live.name, note: block?.note ?? note, warn: block != nil) {
                 if let kind = l.live.kind { TVBoxKindBadge(kind: kind) }
             } trailing: {
                 DSSwitchControl(isOn: Binding(get: { repo.enabled(l.uid) }, set: { store.setEnabled(repo.id, l.uid, $0) }), label: "启用 \(l.live.name)")
@@ -384,17 +382,6 @@ struct TVBoxConfigView: View {
 
     // MARK: Helpers
 
-    /// The section sits below hundreds of lazy rows: the first jump lands near it, the second one on it.
-    private func showBridge(_ proxy: ScrollViewProxy) async {
-        guard Self.wantsBridge else { return }
-        Self.wantsBridge = false
-        tab = .lives
-        for wait in [350, 250] {
-            try? await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000)
-            withAnimation(DS.panel) { proxy.scrollTo("bridge", anchor: .top) }
-        }
-    }
-
     private static let clock: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "MM-dd HH:mm"
@@ -414,7 +401,7 @@ private struct TVBoxSiteRow: View {
         TVBoxRow(title: ref.site.name, note: note, warn: block != nil) {
             TVBoxKindBadge(kind: ref.site.kind).frame(minWidth: 44, alignment: .leading)
         } trailing: {
-            TVBoxLatency(uid: ref.uid, meters: meters)
+            if block == nil { TVBoxLatency(uid: ref.uid, meters: meters) }
             if block == nil && isOn {
                 TVBoxProbeButton(ref: ref)
             }
@@ -423,11 +410,9 @@ private struct TVBoxSiteRow: View {
     }
 
     private var note: String {
-        switch block {
-        case .bridge: return "需要桥接 · \(ref.site.api)"
-        case .python, .unsupported: return "\(block?.note ?? "") · \(ref.site.api)"
-        case .trust, nil: return ref.site.api
-        }
+        if let block { return "\(block.note) · \(ref.site.api)" }
+        if ref.site.kind == .jar { return "已授权本机运行 · \(ref.site.api)" }
+        return ref.site.api
     }
 }
 

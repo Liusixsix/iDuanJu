@@ -1,0 +1,35 @@
+# i短剧本机 JAR
+
+本模块只服务于定制版 TVBox 的 `type: 3` 且 `api` 以 `csp_` 开头的点播站点。真机包内静态链接 Gnoix 使用的 OpenJDK Zero 和 JavaHost，首次使用时启动，不需要 JIT、安卓设备、单独安装插件或对外开放控制服务。JS、Python、苹果 CMS 和普通直播仍走原路径。
+
+## 构建
+
+在仓库根目录执行 `xcodegen generate`，再用原有 STV scheme 构建。设置集中在 `Packages/LocalJAR/build.yml`，由根目录的 `project.yml` 引用。没有生成的 Xcode 工程或预编译运行时需要提交。
+
+- 默认真机版本为 arm64、iOS 17+。预构建脚本下载 [AppleRuntime-ios.tar.gz](https://github.com/oilycn/Gnoix-TvboxRuntimePlugin/releases/tag/v1.0.0)，存入忽略目录 `third_party/jar-ios/`。每次先验证固定的 SHA-256。缺失或校验失败会停止构建。
+- 离线构建时可预放同名文件，或向 xcodebuild 传入 `IDJ_JAR_ARCHIVE=/绝对路径/AppleRuntime-ios.tar.gz`。更新运行时需同时核对摘要、JNI 入口、JavaHost 请求格式、包内资源与授权说明，参见 [NOTICE](NOTICE)。
+- 模拟器自动排除引擎。在真机命令中追加 `IDJ_JAR=NO` 可构建不带 JAR 的 iOS 16+ 版本。不要对带引擎的可执行文件额外 strip 导出符号，JNI 依赖按名称查找。
+- 上游更新后重新运行 `scripts/check-tvbox-upstream.sh`，确认 XcodeGen 的 include 和局域网用途描述仍在。若上游提高最低系统版本，调整本目录中的最低版本设置。
+
+## 授权与限制
+
+在 TVBox 配置中先信任来源，再开启“允许此配置运行 JAR”。首次获取文件时会绑定实际内容。配置中的 JAR 站点或文件发生变化时，需核实来源并重新授权。删除配置、取消信任或关闭开关会撤销后续调用权限。授权不参与应用的配置同步。
+
+JAR 在应用进程内执行，可以读写应用数据和自行联网。应用的下载策略只约束宿主发出的请求。撤权会中断请求并阻止后续调用，不能强制卸载已启动的 JVM 或保证插件自建线程已经退出。如需彻底结束，应退出应用。请只授权可核实的可信代码。错误的本机库或插件异常退出可能导致应用闪退。
+
+- 支持普通 JAR 和包含 classes.dex 的归档，单个文件不超过 20 MiB。站点级 jar 优先，未配置则使用全局 spider。解析和下载由 TVBox 引擎处理。带 MD5 的引用会额外校验。使用缓存时会再核对内容。
+- 支持首页、分类与筛选、搜索、详情、播放地址、部分站点动作和标准 /proxy 的缓冲媒体响应。本机代理只转交给对应配置、已就绪且仍有权限的站点。无法保证 Android 专用组件、依赖特定本机库或需要交互登录的站点可用。
+- 此 JavaHost 没有提供独立的 jsonExt / jsonExtMix 解析器或 liveContent 直播接口。不要将它们与 type 3 点播站点混淆。
+
+## 验证
+
+模拟器上运行 STVTests 中的 LocalJarTests、LocalJarAuthorizationTests、JarArchiveTests、JarProxyTests、TVBoxEngineTests 和 TVBoxRuntimeTests，验证授权、协议、文件校验、取消和代理路由。模拟器的协议测试使用可注入的响应，不会执行第三方 JAR。
+
+真实 JVM 冒烟测试使用自写的 `STVTests/Fixtures/local-jar/Offline.java`。在 iOS 17+ 真机上运行 `LocalJarTests/testDeviceRuntimeRunsOfflineFixture`。示例只返回离线 JSON 和 .invalid 域名，无需加载公网订阅或请求媒体，示例 JAR 只进测试包。可用 JDK 17 从源码重建，以下命令中的 JAVA_HOST 指向解压后 iphoneos/Resources/JavaHost 目录。
+
+```sh
+fixture=STVTests/Fixtures/local-jar
+classes=$(mktemp -d)
+javac --release 8 -g:none -encoding UTF-8 -cp "$JAVA_HOST/host.jar" -d "$classes" "$fixture/Offline.java"
+jar --create --file "$fixture/Offline.jar" --no-manifest --date=2020-01-01T00:00:00Z -C "$classes" com/github/catvod/spider/Offline.class
+```

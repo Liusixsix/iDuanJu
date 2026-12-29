@@ -249,7 +249,7 @@ final class TVBoxEngine {
                 out.append(e.value)
             }
         }
-        func heavy(_ s: SpiderSession) -> Bool { s.kind == .js || s.kind == .py }
+        func heavy(_ s: SpiderSession) -> Bool { s.kind.isCode }
         over(Array(sessions.filter { heavy($0.value) }), 8)
         over(Array(sessions.filter { !heavy($0.value) }), 48)
         return out
@@ -263,9 +263,9 @@ final class TVBoxEngine {
         case .cmsXml, .cmsJson: return CmsSpider(site, http)
         case .remote: return RemoteSpider(site, http, localExt: repo.local && TVBoxNet.isLoopback(site.api))
         case .jar:
-            guard let host = platform.jar, host.paired else { throw TVBoxError("JAR 站点需要配对 Android 桥接") }
+            guard let host = platform.jar else { throw TVBoxError("此版本未包含本机 JAR 引擎") }
             if SpiderRef.parse(jar).isEmpty { throw ProviderError.invalid("配置没有给出 spider 地址") }
-            return try host.spider(site: site, jar: jar)
+            return try host.spider(site: site, jar: jar, repo: repo, http: http, uid: uid) { [weak self] in self?.proxyPort ?? 0 }
         case .js:
             let p = platform
             guard let factory = p.js else { throw TVBoxError("此版本未包含 JavaScript 运行时") }
@@ -290,7 +290,6 @@ final class TVBoxEngine {
 
     private func begin(_ s: Spider, _ site: TVBoxSite) throws {
         switch site.kind {
-        case .jar: break // initialised on the paired device
         case .remote: try s.start(ext: site.ext) // sent to another host: never read through the loopback server
         case .py:
             let (_, ext) = try PySpider.script(site.api, site.ext)
@@ -326,6 +325,9 @@ final class TVBoxEngine {
 
     private func fixer(_ ref: SiteRef) -> (String) -> String {
         { [weak self] u in
+            if ref.site.kind == .jar, u.hasPrefix("proxy://") || u.hasPrefix("/proxy?") || u.hasPrefix("http://127.0.0.1:") || u.hasPrefix("http://localhost:") {
+                return (try? JarProxy.localURL(u, port: self?.proxyPort ?? 0, siteKey: ref.uid)) ?? ""
+            }
             if u.hasPrefix("proxy://") || u.contains("127.0.0.1:9978") || u.contains("localhost:9978") { return VodMapper.localProxy(u, self?.proxyPort ?? 0, ref.site.key) }
             return u.hasPrefix("//") ? "https:" + u : u
         }
@@ -479,7 +481,12 @@ final class TVBoxEngine {
     private func play(_ ref: SiteRef, _ vid: String, _ flag: String, _ id: String) async throws -> HGResolvedVideo {
         if let p = TVBoxUrl.p2p(id) { throw TVBoxError("\(p) 链接需要 P2P 内核，暂不支持") }
         let config = ref.repo.config
-        let text = try await call(ref, "播放") { try $0.playerContent(flag: flag, id: id, vipFlags: config.flags) }
+        let text = try await call(ref, "播放") { spider in
+            if let local = spider as? LocalJarSpider, let detail = TVBoxId.parseEpisode(vid)?.id {
+                return try local.play(flag: flag, id: id, detail: detail)
+            }
+            return try spider.playerContent(flag: flag, id: id, vipFlags: config.flags)
+        }
         if text.trimmed.isEmpty { throw ProviderError.upstream("站点没有返回播放信息") }
         let r = try PlayerResult.parse(text)
         var manual: ParseChain.Manual?
@@ -501,12 +508,12 @@ final class TVBoxEngine {
 
     private func chain(_ repo: RepoRuntime, _ jar: String) -> ParseChain {
         var parsers: JarParsers?
-        if let host = platform.jar, host.paired, repo.trusted, !SpiderRef.parse(jar).isEmpty { parsers = BridgeParsers(host: host, jar: jar, session: { [self] in parseSession(repo) }) }
+        if let host = platform.jar, host.supportsParsers, repo.trusted, !SpiderRef.parse(jar).isEmpty { parsers = ExtensionParsers(host: host, jar: jar, session: { [self] in parseSession(repo) }) }
         return ParseChain(config: repo.config, http: http(repo), sniffer: platform.sniffer, jar: parsers, allowPrivate: repo.allowPrivate, preferred: repo.parse)
     }
 
-    /// 解析 types 2 and 3 on the paired device.
-    private struct BridgeParsers: JarParsers {
+    /// Optional standalone JAR parsers (types 2 and 3).
+    private struct ExtensionParsers: JarParsers {
         let host: JarHost
         let jar: String
         let session: () -> SpiderSession
@@ -560,7 +567,7 @@ final class TVBoxEngine {
     private func stream(_ repo: RepoRuntime, _ id: String, _ name: String, _ s: TVBoxUrl.Stream, _ headers: [String: String], _ subs: [HGSubtitle], _ format: String) throws -> HGStream? {
         if s.url.isEmpty { return nil }
         if let p = TVBoxUrl.p2p(s.url) { throw TVBoxError("\(p) 链接需要 P2P 内核，暂不支持") }
-        if let why = LanPolicy.refusal(s.url, lan: repo.allowPrivate, own: runningPort, bridge: platform.jar?.address ?? "") { throw TVBoxError(why) }
+        if let why = LanPolicy.refusal(s.url, lan: repo.allowPrivate, own: runningPort) { throw TVBoxError(why) }
         let host = TVBoxUrl.host(s.url)
         var all = headers.merging(s.headers) { $1 }
         for rule in repo.config.headers where rule.matches(host) { all.merge(rule.headers) { $1 } }
@@ -629,6 +636,7 @@ final class TVBoxEngine {
 
     private func fetchLive(_ ref: LiveRef) async throws -> String {
         let live = ref.live
+        if live.kind == .jar && platform.jar is LocalJarHost { throw TVBoxError("本机 JAR 引擎暂不支持 liveContent 直播列表") }
         if live.kind != nil {
             let site = TVBoxSite(key: "live_" + live.name, name: live.name, type: 3, api: live.api, ext: live.ext, jar: live.jar, timeoutMs: live.timeoutMs)
             let s = session(ref.repo.id + "/live-" + ref.uid, site, ref.repo, "live-" + ref.uid, ref.repo.config.jarOf(live))
@@ -777,17 +785,24 @@ final class TVBoxEngine {
     /// Handler of the loopback server (query and lower-cased request headers merged). Blocking; runs on the server's thread.
     func proxy(_ params: [String: String]) -> ProxyReply {
         let kind = params["do"] ?? ""
-        switch kind {
-        case "ck": return .text("ok")
-        case "file": return file(params["path"] ?? "")
-        case "live": return liveProxy(params)
-        default: break
-        }
         let siteKey = params["siteKey"] ?? ""
-        let script = kind == "js" || kind == "py"
-        let ref = script || !siteKey.isEmpty ? proxyTarget(kind == "js" ? .js : kind == "py" ? .py : .jar, siteKey) : nil
-        if script && ref == nil { return .text("没有找到站点 \(siteKey)", code: 404) }
-        guard let ref else { return .text("no handler", code: 404) }
+        let ref: SiteRef?
+        if params["jarLocal"] == "1" {
+            // No key fallback across configs. A generic proxy request cannot start a new JVM session.
+            ref = locked { sites[siteKey] }
+            guard let ref, ref.site.kind == .jar, ref.repo.trusted, status(siteKey) == .ready else {
+                return .text("JAR 站点未就绪", code: 404)
+            }
+        } else {
+            switch kind {
+            case "ck": return .text("ok")
+            case "file": return file(params["path"] ?? "")
+            case "live": return liveProxy(params)
+            case "js", "py": ref = proxyTarget(kind == "js" ? .js : .py, siteKey)
+            default: return .text("no handler", code: 404)
+            }
+        }
+        guard let ref else { return .text("没有找到站点 \(siteKey)", code: 404) }
         do {
             let block: (Spider) throws -> ProxyReply? = { try $0.proxyLocal(params) }
             var reply: ProxyReply?

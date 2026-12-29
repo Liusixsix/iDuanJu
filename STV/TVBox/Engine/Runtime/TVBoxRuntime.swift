@@ -19,7 +19,7 @@ enum TVBoxRuntime {
         TVBoxPlatform(
             js: { try QuickJSEngine() },
             python: PythonRuntime.isAvailable ? PythonEngine.shared : nil,
-            jar: BridgeClient.shared,
+            jar: LocalJarHost.shared,
             sniffer: WebSniffer(ownPort: { proxy.port }),
             jsAsset: jsAsset,
             makeHost: { siteKey, http, port in

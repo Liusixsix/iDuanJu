@@ -1,0 +1,29 @@
+# Included by project.yml. Only the physical-device archive ships Zero.
+settings:
+  IDJ_JAR: YES
+  IDJ_JAR_MIN_YES: "17.0"
+  IDJ_JAR_MIN_NO: "16.0"
+  "IPHONEOS_DEPLOYMENT_TARGET[sdk=iphoneos*]": "$(IDJ_JAR_MIN_$(IDJ_JAR))"
+targets:
+  STV:
+    settings:
+      # JNI resolves symbols by name even when there are no static references.
+      IDJ_JAR_STRIP_YES: NO
+      IDJ_JAR_STRIP_NO: YES
+      "STRIP_INSTALLED_PRODUCT[sdk=iphoneos*]": "$(IDJ_JAR_STRIP_$(IDJ_JAR))"
+      IDJ_JAR_SWIFT_YES: STV_LOCAL_JAR
+      IDJ_JAR_LINK_YES: '-Wl,-export_dynamic -Xlinker -force_load -Xlinker "$(DERIVED_FILE_DIR)/LocalJAR/iphoneos/lib/libTVAppleRuntime.a" "$(DERIVED_FILE_DIR)/LocalJAR/TvboxAppleRuntime.o" -lc++ -lz -liconv -framework Security'
+      "OTHER_LDFLAGS[sdk=iphoneos*]": "$(inherited) $(IDJ_JAR_LINK_$(IDJ_JAR))"
+      "SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphoneos*]": "$(inherited) $(IDJ_JAR_SWIFT_$(IDJ_JAR))"
+      "SWIFT_INCLUDE_PATHS[sdk=iphoneos*]": '$(inherited) "$(SRCROOT)/Packages/LocalJAR"'
+    preBuildScripts:
+      - name: Prepare TVBox OpenJDK Zero
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - "$(DERIVED_FILE_DIR)/LocalJAR/iphoneos/lib/libTVAppleRuntime.a"
+          - "$(DERIVED_FILE_DIR)/LocalJAR/TvboxAppleRuntime.o"
+        script: bash "$SRCROOT/Packages/LocalJAR/prepare.sh"
+  STVTests:
+    settings:
+      # @testable import STV also resolves its Clang module dependencies.
+      "SWIFT_INCLUDE_PATHS[sdk=iphoneos*]": '$(inherited) "$(SRCROOT)/Packages/LocalJAR"'

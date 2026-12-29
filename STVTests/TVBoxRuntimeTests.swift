@@ -3,8 +3,7 @@ import WebKit
 import XCTest
 @testable import STV
 
-/// Runtimes of the TVBox engine: script host, QuickJS spiders (same cases as JsSpiderTest.kt), loopback proxy, JAR-bridge
-/// client (vectors of BridgeTest.kt), sniffer, Python spiders.
+/// Runtimes of the TVBox engine: script host, QuickJS spiders (same cases as JsSpiderTest.kt), loopback proxy, sniffer, Python spiders.
 final class TVBoxRuntimeTests: XCTestCase {
     // MARK: Fixtures
 
@@ -502,77 +501,6 @@ final class TVBoxRuntimeTests: XCTestCase {
         XCTAssertEqual(a.port, 0)
         XCTAssertEqual(a.start(), pa)
         XCTAssertEqual(try ask(pa, "GET /proxy?do=ck HTTP/1.1\r\n\r\n").status, 200)
-    }
-
-    // MARK: JAR bridge
-
-    private func bridge(code: String = "ABCD2345EFGH", reply: @escaping (URLRequest) throws -> (Int, String)) -> BridgeClient {
-        BridgeClient(store: .init(address: { "192.168.1.2:9979" }, setAddress: { _ in }, code: { code }, setCode: { _ in }), now: { Date(timeIntervalSince1970: 1_800_000_000) }, nonce: { "nonce-0001" }) { r, _ in
-            let (s, t) = try reply(r)
-            return (s, Data(t.utf8))
-        }
-    }
-
-    /// Same inputs as `BridgeAuth` in BridgeTest.kt, values computed with an independent HMAC.
-    func testBridgeSignatures() {
-        XCTAssertEqual(BridgeClient.sign(code: "ABCD2345", time: "1800000000", nonce: "nonce-0001", body: Data(#"{"api":"csp_A"}"#.utf8)), "a67869f2a8dc3a096bbfede3fa01213540a14ea9ff1079fd1e1ffba80a4a1f0e")
-        XCTAssertEqual(BridgeClient.sign(code: "ABCD2345", time: "1800000000", nonce: "nonce-0001", body: Data()), "028410763c0bd0af5c2f36cd2ae4c9d059f7eecf84301b0f57b47ae34266791c")
-        XCTAssertEqual(HostCrypto.hex(BridgeClient.hmac("ABCD2345", "proxy\n1800014400\ndo=bili&id=%E4%B8%AD")), "3e2ffa0284e6068584708ede8c69e216de6390de75b02a1b11922c418b79e9ca")
-    }
-
-    func testBridgeCallsAreSignedAndAnswersAreRead() throws {
-        var last: URLRequest?
-        let c = bridge { r in last = r; return (200, #"{"v":"{\"url\":\"http://192.168.1.2:9979/bridge/proxy?do=x&idj_exp=1&idj_sign=2\"}"}"#) }
-        XCTAssertTrue(c.paired)
-        let site = TVBoxSite(key: "k", name: "n", type: 3, api: "csp_A", ext: #"{"a":1}"#)
-        let s = try c.spider(site: site, jar: "https://j.example/a.jar;md5;0")
-        XCTAssertEqual(try s.playerContent(flag: "f", id: "id", vipFlags: ["qq"]), #"{"url":"http://192.168.1.2:9979/bridge/proxy?do=x&idj_exp=1&idj_sign=2"}"#)
-        let r = try XCTUnwrap(last), body = try XCTUnwrap(r.httpBody), o = try obj(String(decoding: body, as: UTF8.self))
-        XCTAssertEqual(r.url?.absoluteString, "http://192.168.1.2:9979/bridge/call"); XCTAssertEqual(r.httpMethod, "POST")
-        XCTAssertEqual(o["siteKey"] as? String, "k"); XCTAssertEqual(o["api"] as? String, "csp_A"); XCTAssertEqual(o["ext"] as? String, #"{"a":1}"#); XCTAssertEqual(o["jar"] as? String, "https://j.example/a.jar;md5;0"); XCTAssertEqual(o["method"] as? String, "playerContent")
-        XCTAssertEqual(RT.json(o["args"] as Any), #"["f","id",["qq"]]"#)
-        XCTAssertEqual(r.value(forHTTPHeaderField: "X-Idj-Time"), "1800000000"); XCTAssertEqual(r.value(forHTTPHeaderField: "X-Idj-Nonce"), "nonce-0001")
-        XCTAssertEqual(r.value(forHTTPHeaderField: "X-Idj-Sign"), BridgeClient.sign(code: "ABCD2345EFGH", time: "1800000000", nonce: "nonce-0001", body: body))
-        _ = try c.parse(jar: "j", method: "jsonExt", args: ["key", ["甲": "https://p.example/?url="], "https://v.example/1"])
-        XCTAssertEqual((try obj(String(decoding: try XCTUnwrap(last?.httpBody), as: UTF8.self))["args"] as? [Any])?.count, 3)
-        _ = try s.detailContent(ids: ["a"])
-        XCTAssertEqual(RT.json(try obj(String(decoding: try XCTUnwrap(last?.httpBody), as: UTF8.self))["args"] as Any), #"[["a"]]"#)
-        let yes = bridge { _ in (200, #"{"v":"true"}"#) }
-        XCTAssertTrue(try yes.spider(site: site, jar: "j").manualVideoCheck())
-    }
-
-    func testBridgeErrorsAreReadable() throws {
-        func fails(_ code: Int, _ body: String) -> String { message { try bridge { _ in (code, body) }.call(siteKey: "", api: "a", ext: "", jar: "", method: "homeContent", args: [], tag: nil) } }
-        XCTAssertTrue(fails(401, #"{"e":"两台设备的时间相差超过 60 秒"}"#).contains("自动设置时间")); XCTAssertTrue(fails(401, #"{"e":"配对码不正确"}"#).contains("重新配对"))
-        XCTAssertTrue(fails(403, #"{"e":"这台设备还没有信任该配置"}"#).contains("还没有信任")); XCTAssertTrue(fails(429, #"{"e":"x"}"#).contains("一分钟")); XCTAssertEqual(fails(502, #"{"e":"「站」网络超时"}"#), "桥接：「站」网络超时")
-        XCTAssertTrue(fails(404, #"{"e":"没有这个接口"}"#).contains("版本")); XCTAssertTrue(fails(200, "<html>").contains("没有 i短剧"))
-        XCTAssertTrue(message { try bridge { _ in throw URLError(.cannotConnectToHost) }.call(siteKey: "", api: "", ext: "", jar: "", method: "x", args: [], tag: nil) }.contains("同一局域网"))
-        let none = BridgeClient(store: .init(address: { "" }, setAddress: { _ in }, code: { nil }, setCode: { _ in }))
-        XCTAssertFalse(none.paired); XCTAssertTrue(message { try none.spider(site: TVBoxSite(key: "k", name: "n", type: 3, api: "csp_A"), jar: "") }.contains("配对"))
-    }
-
-    func testBridgePairing() async throws {
-        XCTAssertEqual(BridgeClient.normalizeCode(" abcd-2345 efgh\n"), "ABCD2345EFGH"); XCTAssertEqual(BridgeClient.normalizeCode("ＡＢ－２３"), "AB23")
-        XCTAssertEqual(try BridgeClient.normalizeAddress("http://192.168.1.2/"), "192.168.1.2:9979"); XCTAssertEqual(try BridgeClient.normalizeAddress("10.0.0.3:8000"), "10.0.0.3:8000"); XCTAssertEqual(try BridgeClient.normalizeAddress("box.local"), "box.local:9979")
-        for bad in ["8.8.8.8", "evil.example", "", "192.168.1.2:99999"] { XCTAssertThrowsError(try BridgeClient.normalizeAddress(bad), bad) }
-        var stored: (String, String?) = ("", nil)
-        var answer = (401, #"{"e":"配对码不正确"}"#)
-        let c = BridgeClient(store: .init(address: { stored.0 }, setAddress: { stored.0 = $0 }, code: { stored.1 }, setCode: { stored.1 = $0 })) { r, _ in
-            XCTAssertEqual(r.url?.path, "/bridge/ping"); XCTAssertEqual(r.httpBody ?? Data(), Data())
-            return (answer.0, Data(answer.1.utf8))
-        }
-        do { try await c.pair(address: "192.168.1.2", code: "abcd-2345-efgh"); XCTFail("accepted") } catch { XCTAssertTrue(SpiderErrors.text(error).contains("配对码不正确")) }
-        do { try await c.pair(address: "192.168.1.2", code: "abcd"); XCTFail("short") } catch { XCTAssertTrue(SpiderErrors.text(error).contains("12")) }
-        XCTAssertFalse(c.paired); XCTAssertNil(stored.1)
-        answer = (200, #"{"v":"ok"}"#)
-        try await c.pair(address: "192.168.1.2", code: "abcd-2345-efgh")
-        XCTAssertTrue(c.paired); XCTAssertEqual(stored.0, "192.168.1.2:9979"); XCTAssertEqual(stored.1, "ABCD2345EFGH")
-        await c.refresh()
-        try await Task.sleep(nanoseconds: 100_000_000)
-        let state = await c.status.state
-        XCTAssertEqual(state, .online)
-        c.unpair()
-        XCTAssertFalse(c.paired); XCTAssertEqual(stored.0, "")
     }
 
     // MARK: Sniffer

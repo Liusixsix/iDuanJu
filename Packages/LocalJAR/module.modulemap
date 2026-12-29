@@ -1,0 +1,4 @@
+module TVAppleRuntime {
+    header "TvboxAppleRuntime.h"
+    export *
+}

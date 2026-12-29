@@ -1,4 +1,3 @@
-import Combine
 import SwiftUI
 import UIKit
 
@@ -9,28 +8,25 @@ func tvboxErrorText(_ e: Error) -> String { SpiderErrors.text(e).nonEmptyOr("加
 
 /// Why a site cannot run on this device right now.
 enum SiteBlock: Equatable {
-    case unsupported, trust, bridge, python
+    case unsupported, trust, jarUnavailable, jarAuthorization, python
 
     var note: String {
         switch self {
         case .unsupported: return "不支持的类型"
         case .trust: return "需要信任配置"
-        case .bridge: return "需要桥接"
+        case .jarUnavailable: return LocalJarHost.unavailableReason
+        case .jarAuthorization: return "需要本机 JAR 授权"
         case .python: return PythonRuntime.missingMessage
         }
     }
 }
 
-extension BridgeStatus {
-    /// Only whether a device is paired: the status itself changes with every bridge request.
-    static let pairing = BridgeClient.shared.status.$state.map { _ in BridgeClient.shared.paired }.removeDuplicates()
-}
-
 extension TVBoxRepo {
     @MainActor func block(_ kind: SiteKind) -> SiteBlock? {
         if kind == .unsupported { return .unsupported }
+        if kind == .jar && !LocalJarHost.isAvailable { return .jarUnavailable }
         if kind.isCode && !trusted { return .trust }
-        if kind == .jar && !BridgeClient.shared.paired { return .bridge }
+        if kind == .jar && !jarAllowed { return .jarAuthorization }
         if kind == .py && !PythonRuntime.isAvailable { return .python }
         return nil
     }
@@ -38,7 +34,7 @@ extension TVBoxRepo {
 
 extension TVBoxStore {
     /// Panes of the hub belong to one state of one config: a switch, a refresh or a trust change starts over.
-    static func stamp(_ r: TVBoxRepo?) -> String { r.map { "\($0.id)|\($0.record.updatedAt)|\($0.record.trust.rawValue)" } ?? "" }
+    static func stamp(_ r: TVBoxRepo?) -> String { r.map { "\($0.id)|\($0.record.updatedAt)|\($0.record.trust.rawValue)|\($0.jarAllowed)" } ?? "" }
 
     /// Sites a speed test or an aggregated search may touch.
     func runnable(_ repo: TVBoxRepo, _ sites: [TVBoxSiteRef]) -> [TVBoxSiteRef] { sites.filter { repo.block($0.site.kind) == nil } }
@@ -276,6 +272,17 @@ struct KeptPages<Key: Hashable, Page: View>: View {
 // MARK: - Dialogs
 
 extension View {
+    /// Configuration trust permits script sites. Running JARs locally always requires a second decision.
+    func tvboxJarDialog(_ repo: Binding<TVBoxRepo?>) -> some View {
+        let r = repo.wrappedValue
+        return dsDialog("允许在本机运行 JAR？", isPresented: Binding(get: { repo.wrappedValue != nil }, set: { if !$0 { repo.wrappedValue = nil } }),
+                        message: "「\(r?.name ?? "")」中的 JAR 将在本机以本应用的权限执行，可能读写应用数据或访问网络。请只授权来源可靠的配置。\n\n此授权仅对本机的这份配置生效，可随时在 TVBox 配置中关闭。") {
+            [.cancel("暂不"), .primary("允许本机运行", disabled: { false }) {
+                if let r { TVBoxStore.shared.setJarAllowed(r, true) }
+            }]
+        }
+    }
+
     /// Asked once per config before any of its code runs; leaving it unanswered means 暂不.
     func tvboxTrustDialog(_ repo: Binding<TVBoxRepo?>) -> some View {
         let r = repo.wrappedValue
@@ -293,6 +300,8 @@ private func trustMessage(_ r: TVBoxRepo) -> String {
     let kinds: [SiteKind] = [.jar, .js, .py]
     let parts = kinds.compactMap { k in counts[k].map { "\(k.badge) \($0) 个" } }
     let what = parts.joined(separator: "、").nonEmptyOr("扩展解析或直播脚本")
-    let jar = counts[.jar] == nil ? "" : "JAR 站点由配对的安卓设备代为运行。"
-    return "这个配置包含会在你的设备上运行的代码：\(what)。\(jar)请只信任来源可靠的配置。\n\n不信任时这些站点不会加载，CMS、T4 和直播照常使用；之后可以在配置管理里随时更改。"
+    let hasScripts = counts[.js] != nil || counts[.py] != nil || r.config.lives.contains { $0.kind == .js || $0.kind == .py }
+    let scripts = hasScripts ? "信任后，JS 或 Python 脚本可在本机运行。" : ""
+    let jar = r.hasJar ? "\n\nJAR 可使用本应用的权限，运行前还需单独授权。仅信任配置不会开启 JAR。" : ""
+    return "这份配置包含\(what)。\(scripts)请只信任来源可靠的配置。\(jar)\n\n暂不信任仍可使用无需脚本的采集接口和直播列表。"
 }

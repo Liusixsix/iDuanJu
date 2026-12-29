@@ -11,7 +11,7 @@ enum LanPolicy {
     private static let closed: Set<String> = ["file", "fd", "fdclose", "memory", "hex", "edl", "lavf", "ffmpeg", "av", "concat", "subfile", "slice", "archive", "mf", "null", "content", "asset"]
 
     /// Why a literal address is refused; names are looked up by `check`. `own` = port of the spiders' loopback proxy.
-    static func refusal(_ address: String, lan: Bool?, own: Int = TVBoxRuntime.proxyPort, bridge: String = BridgeClient.shared.address) -> String? {
+    static func refusal(_ address: String, lan: Bool?, own: Int = TVBoxRuntime.proxyPort) -> String? {
         guard let lan else { return nil }
         let scheme = address.substringBefore(":", "").lowercased()
         if scheme == "data" { return nil }
@@ -19,7 +19,7 @@ enum LanPolicy {
         let host = TVBoxUrl.host(address), at = port(address)
         if host.isEmpty { return nil }
         if isThisDevice(host) { return at > 0 && (at == own || at == LocalHLSProxy.shared.boundPort) ? nil : device }
-        if lan || "\(host):\(at)" == bridge { return nil }
+        if lan { return nil }
         let inside = NetGuard.isIPLiteral(host) ? NetGuard.isBlockedIP(host) : host.hasSuffix(".local") || host.hasSuffix(".lan")
         return inside ? message : nil
     }
@@ -30,7 +30,7 @@ enum LanPolicy {
         guard let lan else { return }
         if let why = refusal(address, lan: lan) { throw TVBoxError(why) }
         let host = TVBoxUrl.host(address)
-        if host.isEmpty || NetGuard.isIPLiteral(host) || isThisDevice(host) || "\(host):\(port(address))" == BridgeClient.shared.address { return }
+        if host.isEmpty || NetGuard.isIPLiteral(host) || isThisDevice(host) { return }
         let why = await withCheckedContinuation { (c: CheckedContinuation<String?, Never>) in
             let once = TVBoxOnce<String?>()
             once.deliver { c.resume(returning: try? $0.get()) }

@@ -208,7 +208,7 @@ struct ParseChain {
     }
 
     private func needJar() throws -> JarParsers {
-        guard let jar else { throw TVBoxError("这个解析依赖 JAR，需要配对 Android 桥接并信任当前配置") }
+        guard let jar else { throw TVBoxError("本机 JAR 引擎暂不支持独立的 jsonExt / jsonExtMix 解析") }
         return jar
     }
 

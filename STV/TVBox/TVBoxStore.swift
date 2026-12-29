@@ -10,6 +10,9 @@ struct TVBoxRepo: Identifiable {
     let sites: [TVBoxSiteRef]
     let lives: [TVBoxLiveRef]
     let hasCode: Bool
+    let hasJar: Bool
+    /// Snapshot of the separate device-local grant. Never included in RepoRecord or a synced backup.
+    fileprivate(set) var jarAllowed: Bool
 
     init(_ record: RepoRecord, _ config: TVBoxConfig, error: String? = nil) {
         self.record = record
@@ -18,6 +21,8 @@ struct TVBoxRepo: Identifiable {
         sites = RepoRuntime.siteRefs(record.id, config)
         lives = RepoRuntime.liveRefs(record.id, config)
         hasCode = config.hasCode
+        hasJar = config.sites.contains { $0.kind == .jar }
+        jarAllowed = hasJar && record.trust == .trusted && LocalJarAuthorization.isAllowed(record.id, config: config)
     }
 
     private init(_ old: TVBoxRepo, _ record: RepoRecord) {
@@ -27,6 +32,8 @@ struct TVBoxRepo: Identifiable {
         sites = old.sites
         lives = old.lives
         hasCode = old.hasCode
+        hasJar = old.hasJar
+        jarAllowed = record.trust == .trusted && old.jarAllowed
     }
 
     /// Same content, changed choices.
@@ -436,6 +443,7 @@ final class TVBoxStore: ObservableObject {
 
     func remove(_ id: String) {
         guard let gone = repos.first(where: { $0.id == id }) else { return }
+        LocalJarAuthorization.setAllowed(false, for: id, config: gone.config)
         repos.removeAll { $0.id == id }
         update { s in
             s.repos.removeAll { $0.id == id }
@@ -458,7 +466,28 @@ final class TVBoxStore: ObservableObject {
 
     // MARK: Choices
 
-    func setTrust(_ id: String, _ t: Trust) { replaceRecord(id, push: true) { $0.trust = t } }
+    func setTrust(_ id: String, _ t: Trust) {
+        // A restored or newly granted general trust must not revive an old local JAR permission.
+        if let repo = repos.first(where: { $0.id == id }), t != .trusted || !repo.trusted {
+            LocalJarAuthorization.setAllowed(false, for: id, config: repo.config)
+        }
+        replaceRecord(id, push: true) { $0.trust = t }
+    }
+
+    /// The confirmation can outlive an import or a trust change. Only grant the exact config displayed.
+    func setJarAllowed(_ repo: TVBoxRepo, _ allowed: Bool) {
+        guard let i = repos.firstIndex(where: { $0.id == repo.id }),
+              repos[i].config == repo.config, repos[i].hasJar else { return }
+        if allowed {
+            guard LocalJarHost.isAvailable, repo.trusted, repos[i].trusted,
+                  repo.record.updatedAt == repos[i].record.updatedAt else { return }
+        }
+        LocalJarAuthorization.setAllowed(allowed, for: repo.id, config: repo.config)
+        repos[i].jarAllowed = allowed && LocalJarAuthorization.isAllowed(repo.id, config: repo.config)
+        pushEngine()
+        Self.engine.restart(repo.id)
+    }
+
     func setEnabled(_ repoId: String, _ uid: String, _ on: Bool) { setAllEnabled(repoId, [uid], on) }
     func setAllEnabled(_ repoId: String, _ uids: [String], _ on: Bool) {
         replaceRecord(repoId, push: false) { r in r.disabled = on ? r.disabled.subtracting(uids) : r.disabled.union(uids) }

@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 选择站点: badges, why a site is unavailable, latency; 测速 runs on the sites that can answer.
 struct SitePicker: View {
-    enum Choice { case site(String), config, bridge }
+    enum Choice { case site(String), config }
 
     let repo: TVBoxRepo
     let sites: [TVBoxSiteRef]
@@ -79,25 +79,20 @@ private struct SitePickerRow: View {
             TVBoxRow(title: ref.site.name, note: note, warn: block != nil, selected: selected) {
                 TVBoxKindBadge(kind: ref.site.kind).frame(minWidth: 44, alignment: .leading)
             } trailing: {
-                if block == .bridge { Color.clear.frame(width: 64, height: 1) } else { TVBoxLatency(uid: ref.uid, meters: meters) }
+                if block == nil { TVBoxLatency(uid: ref.uid, meters: meters) }
             }
         }
         .buttonStyle(DSRowPress())
-        .overlay(alignment: .trailing) {
-            if block == .bridge {
-                Button { onChoice(.bridge) } label: { MiniButtonLabel(title: "去配对") }
-                    .buttonStyle(PressScale())
-                    .padding(.trailing, selected ? 42 : 16)
-                    .accessibilityIdentifier("tvbox.pair")
-            }
-        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("tvbox.site.\(ref.site.key)")
     }
 
     private var note: String? {
-        if block == .bridge { return "需要桥接：配对一台安卓设备后可用" }
         if let block { return block.note }
+        if ref.site.kind == .jar {
+            let state = meters.status[ref.uid] == .ready ? "已在本机加载" : "已授权本机运行"
+            return ref.site.searchable ? state : state + " · 不参与搜索"
+        }
         if meters.status[ref.uid] == .ready { return "已加载" }
         return ref.site.searchable ? nil : "不参与搜索"
     }
@@ -159,6 +154,7 @@ struct LivePicker: View {
 
     private func block(_ l: TVBoxLive) -> SiteBlock? { l.kind.flatMap { repo.block($0) } }
     private func note(_ l: TVBoxLive) -> String {
+        if l.kind == .jar { return "本机引擎暂不支持 JAR 直播" }
         if let b = block(l) { return b.note }
         return l.url.nonEmptyOr(l.kind == nil ? "配置内置" : l.api)
     }

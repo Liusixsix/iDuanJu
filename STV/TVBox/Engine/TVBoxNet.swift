@@ -307,8 +307,11 @@ final class TVBoxNet {
     // MARK: Local files
 
     /// Files imported by the user: `clan://localhost/x`, `file:///x` — only inside the import folder.
-    func local(_ url: String) throws -> Data {
+    func local(_ url: String, maxBytes: Int = .max) throws -> Data {
         guard let f = localFile(url) else { throw TVBoxIOError("本地文件不存在：\(TVBoxUrl.fileName(url))（请先导入该文件）") }
+        if maxBytes != .max, let size = try f.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > maxBytes {
+            throw TVBoxIOError("本地文件超过大小限制")
+        }
         return try Data(contentsOf: f)
     }
 
@@ -385,7 +388,7 @@ final class TVBoxNet {
             if TVBoxUrl.isLocal(request.url) {
                 TVBoxWorkers.run { [self] in
                     guard let net else { abort(URLError(.cancelled)); return }
-                    finish(Result { try net.local(request.url) }.map { NetResponse(code: 200, url: request.url, headers: [:], body: $0) })
+                    finish(Result { try net.local(request.url, maxBytes: request.maxBytes) }.map { NetResponse(code: 200, url: request.url, headers: [:], body: $0) })
                 }
                 return
             }

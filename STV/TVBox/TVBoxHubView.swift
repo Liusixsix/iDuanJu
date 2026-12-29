@@ -1,4 +1,3 @@
-import Combine
 import SwiftUI
 
 /// TVBox tab: 点播 / 直播, the current site or live source, search, categories and posters. Playback always goes through the
@@ -9,7 +8,7 @@ struct TVBoxHubView: View {
     @StateObject private var hub = TVBoxHubModel()
     @State private var picking = false
     @State private var asking: TVBoxRepo?
-    @State private var paired = BridgeClient.shared.paired
+    @State private var authorizing: TVBoxRepo?
 
     /// What the page is about, derived once per update.
     private struct Subject {
@@ -20,8 +19,7 @@ struct TVBoxHubView: View {
         let site: TVBoxSiteRef?
         let live: TVBoxLiveRef?
 
-        /// `paired`: what `SiteBlock` depends on besides the config, read here so that the page follows it.
-        @MainActor init(_ store: TVBoxStore, adult: Bool, paired: Bool) {
+        @MainActor init(_ store: TVBoxStore, adult: Bool) {
             let repo = store.activeRepo
             let sites = repo.map { store.visibleSites($0, adult: adult) } ?? []
             let lives = repo.map { store.visibleLives($0) } ?? []
@@ -45,7 +43,7 @@ struct TVBoxHubView: View {
     }
 
     var body: some View {
-        let s = Subject(store, adult: gate.unlocked, paired: paired)
+        let s = Subject(store, adult: gate.unlocked)
         content(s)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .liquidTopBar { header(s) }
@@ -55,6 +53,7 @@ struct TVBoxHubView: View {
             .animation(DS.panel, value: hub.acting)
             .sheet(isPresented: $picking) { if let repo = s.repo { picker(repo, s) } }
             .tvboxTrustDialog($asking)
+            .tvboxJarDialog($authorizing)
             .dsDialog("提示", isPresented: Binding(get: { hub.message != nil }, set: { if !$0 { hub.message = nil } }), message: hub.message) {
                 [.primary("知道了", disabled: { false }, {})]
             }
@@ -62,7 +61,6 @@ struct TVBoxHubView: View {
             .task(id: "\(s.repo?.id ?? "")|\(s.sites.isEmpty)|\(s.lives.isEmpty)") {
                 if s.sites.isEmpty && !s.lives.isEmpty { hub.mode = .live } else if s.lives.isEmpty && !s.sites.isEmpty { hub.mode = .vod }
             }
-            .onReceive(BridgeStatus.pairing) { if $0 != paired { paired = $0 } }
             .onAppear { hub.search.resume() }
             .onDisappear { hub.search.pause() }
             .accessibilityElement(children: .contain)
@@ -75,7 +73,6 @@ struct TVBoxHubView: View {
             .tvboxShot("live,unlock") { hub.mode = .live }
             .tvboxShot("lives") { hub.mode = .live; picking = true }
             .tvboxShot("config,list,menu,rename,paste,manual,parse") { Router.push(.tvboxConfig) }
-            .tvboxShot("bridge") { TVBoxConfigView.openBridge() }
     }
 
     // MARK: Header
@@ -84,7 +81,9 @@ struct TVBoxHubView: View {
         VStack(spacing: 8) {
             topRow(s)
             if let repo = s.repo, repo.error == nil {
-                if repo.needsTrust { trustBanner(repo) }
+                if repo.needsTrust || (repo.trusted && repo.hasJar && !repo.jarAllowed && LocalJarHost.isAvailable) {
+                    trustBanner(repo)
+                }
                 if hub.mode == .vod {
                     if let site = s.site {
                         VodBar(pane: hub.site(site.uid, s.stamp), search: hub.search, site: site, searchable: s.searchable, blocked: s.block != nil)
@@ -133,10 +132,13 @@ struct TVBoxHubView: View {
     }
 
     private func trustBanner(_ repo: TVBoxRepo) -> some View {
-        Button { asking = repo } label: {
+        let message = repo.trusted
+            ? "「\(repo.name)」中的 JAR 需要单独授权才能在本机运行"
+            : "「\(repo.name)」包含代码，请确认来源可靠后再信任"
+        return Button { requestAccess(repo) } label: {
             HStack(spacing: 10) {
                 Image(systemName: "shield.lefthalf.filled").font(.system(size: 16, weight: .medium)).foregroundStyle(STVTheme.accentWarm)
-                Text("「\(repo.name)」含 JAR / JS / Python 站点，信任后才会运行").dsFont(13, relativeTo: .footnote).foregroundStyle(STVTheme.text)
+                Text(message).dsFont(13, relativeTo: .footnote).foregroundStyle(STVTheme.text)
                     .lineLimit(2).multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 MiniButtonLabel(title: "查看")
@@ -147,7 +149,12 @@ struct TVBoxHubView: View {
         }
         .buttonStyle(GlassPress())
         .padding(.horizontal, 16)
-        .accessibilityIdentifier("tvbox.trust")
+        .accessibilityIdentifier(repo.trusted ? "tvbox.jar.prompt" : "tvbox.trust")
+    }
+
+    private func requestAccess(_ repo: TVBoxRepo) {
+        if repo.trusted { authorizing = repo }
+        else { asking = repo }
     }
 
     // MARK: Content
@@ -170,7 +177,7 @@ struct TVBoxHubView: View {
 
     @ViewBuilder private func vod(_ repo: TVBoxRepo, _ s: Subject) -> some View {
         if let site = s.site {
-            VodPages(pane: hub.site(site.uid, s.stamp), search: hub.search, hub: hub, repo: repo, site: site, block: s.block) { asking = repo }
+            VodPages(pane: hub.site(site.uid, s.stamp), search: hub.search, hub: hub, repo: repo, site: site, block: s.block) { requestAccess(repo) }
         } else {
             HubState("没有可用的点播站点", systemImage: "film.stack", message: "可以在配置里启用站点，或换一个配置。", actionTitle: "去配置管理") { Router.push(.tvboxConfig) }
         }
@@ -178,8 +185,10 @@ struct TVBoxHubView: View {
 
     @ViewBuilder private func live(_ repo: TVBoxRepo, _ s: Subject) -> some View {
         if let live = s.live {
-            if let kind = live.live.kind, let block = repo.block(kind) {
-                VodBlocked(repo: repo, kind: kind, block: block) { asking = repo }
+            if live.live.kind == .jar {
+                HubState("暂不支持 JAR 直播", systemImage: "tv", message: "本机引擎没有提供 liveContent 接口，可切换到 M3U 或 TXT 直播列表。")
+            } else if let kind = live.live.kind, let block = repo.block(kind) {
+                VodBlocked(repo: repo, kind: kind, block: block) { requestAccess(repo) }
             } else {
                 LivePage(pane: hub.live(live.uid, s.stamp), live: live).id(live.uid)
             }
@@ -199,7 +208,6 @@ struct TVBoxHubView: View {
                     store.setLastSite(repo.id, uid)
                     hub.search.clear()
                 case .config: Router.push(.tvboxConfig)
-                case .bridge: TVBoxConfigView.openBridge()
                 }
             }
         } else {
@@ -252,8 +260,10 @@ struct VodBlocked: View {
         switch block {
         case .trust:
             HubState("\(kind.badge) 站点尚未启用", systemImage: "shield.lefthalf.filled", message: "这个站点的代码需要你先信任「\(repo.name)」才会运行。", actionTitle: "信任配置", action: onTrust)
-        case .bridge:
-            HubState("JAR 站点需要桥接", systemImage: "personalhotspot", message: "iOS 不能运行 JAR。把同一局域网里的安卓设备配对为桥接后，由它代为运行这个站点。", actionTitle: "去配对") { TVBoxConfigView.openBridge() }
+        case .jarAuthorization:
+            HubState("尚未允许在本机运行 JAR", systemImage: "lock.shield", message: "「\(repo.name)」已信任。运行本站的 JAR 还需单独授权。", actionTitle: "查看授权", action: onTrust)
+        case .jarUnavailable:
+            HubState("本机 JAR 引擎不可用", systemImage: "cpu", message: LocalJarHost.unavailableReason, actionTitle: "查看配置") { Router.push(.tvboxConfig) }
         case .python:
             HubState(PythonRuntime.missingMessage, systemImage: "curlybraces", message: "可以换一个站点，或使用带 Python 运行时的版本。")
         case .unsupported:

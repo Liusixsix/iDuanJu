@@ -6,7 +6,6 @@ import UIKit
 /// request. It only listens on 127.0.0.1, only answers requests addressed to it (no DNS rebinding through a web page) and
 /// none that a web page sends: players and spiders send no foreign `Origin`.
 final class LocalProxy: @unchecked Sendable {
-    /// 9979 belongs to the JAR bridge of Android devices.
     static let ports: [UInt16] = [9978] + Array(9980...9998)
 
     /// Query and lower-cased request headers merged (the query wins).
@@ -226,7 +225,9 @@ final class LocalProxy: @unchecked Sendable {
             params = ["do": "file", "path": String(path.dropFirst(6))]
         } else if path != "/proxy" { return .text("not found", code: 404) }
         if params["do"] == "ck" { return .text("ok") }
-        for (k, v) in r.headers where params[k] == nil { params[k] = v }
+        if params["jarLocal"] != "1" {
+            for (k, v) in r.headers where params[k] == nil { params[k] = v }
+        }
         let h = locked { handler }
         return Self.ranged(h(params), r.headers["range"])
     }

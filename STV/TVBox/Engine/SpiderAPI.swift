@@ -19,7 +19,7 @@ enum SiteKind: String, Codable, Sendable {
         }
     }
 
-    /// Runs downloaded code on the device (or, for JAR, on the paired one): needs the config's trust.
+    /// Runs downloaded code on the device: needs the config's trust.
     var isCode: Bool { self == .jar || self == .js || self == .py }
 
     static func of(type: Int, api: String) -> SiteKind {
@@ -188,18 +188,11 @@ protocol PyEngine: AnyObject {
     func interrupt(key: String)
 }
 
-/// JAR sites run on a paired Android device (`JAR 桥接`).
+/// JAR site execution and optional standalone parsing extensions are separate capabilities.
 protocol JarHost: AnyObject {
-    var paired: Bool { get }
-    /// `host:port` of the paired device, "" without one.
-    var address: String { get }
-    func spider(site: TVBoxSite, jar: String) throws -> Spider
-    /// 解析 types 2 (`jsonExt`) and 3 (`jsonExtMix`).
+    var supportsParsers: Bool { get }
+    func spider(site: TVBoxSite, jar: String, repo: RepoRuntime, http: TVBoxHttp, uid: String, port: @escaping () -> Int) throws -> Spider
     func parse(jar: String, method: String, args: [Any]) throws -> String
-}
-
-extension JarHost {
-    var address: String { "" }
 }
 
 // MARK: Sniffing
