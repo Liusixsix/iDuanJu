@@ -176,6 +176,43 @@ enum VodMapper {
 
     private static let separators = TVBoxRegex("[,，/、]|\\s{2,}")
 
+    // Match provider labels, not arbitrary substrings of titles or numeric line numbers.
+    private static let drive = TVBoxRegex(#"(^|[^\p{L}\p{N}])(优汐|夸父|夸克|阿里|天翼|迅雷|百度|UC|Quark|Aliyun(?:Drive)?|Alipan|PikPak|Xunlei|Baidu|123Pan|115Pan)(?=$|[^\p{L}]|线路|资源|分享|高清|超清|蓝光|原画|(?:智|原|无限)(?:[0-9]+|$))"#, .caseInsensitive)
+    private static let direct = TVBoxRegex(#"直连|直链|直播放|(^|[^a-z0-9])(hls|m3u8|mp4|direct)(?![a-z])"#, .caseInsensitive)
+
+    private static func jarPriority(_ line: Line) -> Int {
+        let name = line.flag
+        if name.contains("扫码") || name.contains("需登录") { return 3 }
+        if line.eps.allSatisfy({ e in
+            let url = TVBoxUrl.vod(e.play).url
+            return TVBoxUrl.isHttp(url) && TVBoxUrl.isVideo(url)
+        }) { return 0 }
+        if name.contains("网盘") || name.contains("云盘") || drive.test(name) { return 3 }
+        return direct.test(name) ? 1 : 2
+    }
+
+    /// Order the player's existing failover candidates without invoking any of them.
+    /// History stores a position in the default line, so only an equivalent episode
+    /// sequence can replace it. The player matches other lines by title on failure.
+    private static func jarOrder(_ lines: [Line]) -> [Int] {
+        let ranks = lines.map(jarPriority)
+        var order = lines.indices.sorted { ranks[$0] == ranks[$1] ? $0 < $1 : ranks[$0] < ranks[$1] }
+        guard order.first != 0 else { return order }
+        let original = lines[0].eps.map { SourceEpisode.key($0.name) }
+        let preferred = order.firstIndex { index in
+            if index == 0 { return true }
+            let candidate = lines[index].eps
+            guard candidate.count == original.count else { return false }
+            if candidate.count == 1, !original[0].hasPrefix("#"), !SourceEpisode.key(candidate[0].name).hasPrefix("#") { return true }
+            return candidate.indices.allSatisfy { SourceEpisode.key(candidate[$0].name) == original[$0] }
+        }
+        if let preferred, preferred > 0 {
+            let first = order.remove(at: preferred)
+            order.insert(first, at: 0)
+        }
+        return order
+    }
+
     static func detail(_ o: JSONObject, _ uid: String, _ id: String, _ site: TVBoxSite, _ fix: (String) -> String) throws -> HGSeriesDetail {
         guard let v = J.arr(o["list"]).first as? JSONObject else { throw ProviderError.upstream(o.string("msg").nonEmptyOr("站点没有返回详情")) }
         let title = plain(s(v["vod_name"], 200))
@@ -189,8 +226,11 @@ enum VodMapper {
         if ContentFilter.isBlocked([title] + tags) { throw TVBoxError("该内容已被过滤") }
         let all = lines(v.string("vod_play_from"), v.string("vod_play_url"))
         if all.isEmpty { throw TVBoxError("站点没有给出播放列表") }
-        let play = all.enumerated().map { li, l in
-            HGPlayLine(id: String(li), name: l.flag, episodes: l.eps.enumerated().map { i, e in
+        // The server's original line index remains the identity used by history and manual picks.
+        let order = site.kind == .jar && all.count > 1 ? jarOrder(all) : Array(all.indices)
+        let play = order.map { li in
+            let l = all[li]
+            return HGPlayLine(id: String(li), name: l.flag, episodes: l.eps.enumerated().map { i, e in
                 HGEpisode(ep: i + 1, vid: TVBoxId.episode(id, li, i), duration: 0, title: e.name, page: l.flag, media: JSONObject().put("f", l.flag).put("id", e.play).toString())
             })
         }

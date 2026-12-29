@@ -27,12 +27,16 @@ JAR 在应用进程内执行，可以读写应用数据和自行联网。应用�
 ## 加载与排查
 
 - 打开普通详情时，换源按钮只读取已配置的站点清单。读取清单不会预热或执行上次的站点。用户选中 JAR 站点或发起需要该站点的操作后才进入本机引擎。
-- iOS 端首次加载包含下载、DEX 转换和站点初始化。最多同时处理两个普通 JAR 请求，在排队结束后计时。初始化、首页和分类各给 JavaHost 至少 90 秒，搜索、详情和播放至少 60 秒。更长的站点配置最多取 150 秒。Swift 计时另留 5 秒返回结果，初始化另给归档下载 30 秒。
+- 首次加载仍包含下载、DEX 转换和站点初始化。同一订阅下，内容和运行时版本都相同的 JAR 可复用转换结果。站点数据目录保持隔离。真机首次成功启动后约 5 秒，在前台且电量模式和温度允许时，可对已识别的 DEX 尝试一次小批量预转换。普通 class 文件和使用独立加载器的加固 JAR 可能跳过这一步。
+- 同时处理至多两个普通 JAR 请求。播放、详情等交互请求优先于等待中的全站搜索和测速，争用这两个名额时最多等待 8 秒。站点内部仍串行执行。初始化、首页和分类各给 JavaHost 90～150 秒，另留 5 秒返回结果，归档下载另有 30 秒。热启动后的搜索、详情和播放按站点配置取 10～20 秒，默认 15 秒，外层另留 2 秒。这些是分段时限，多条线路和冷启动的总等待可能更长。
+- 仅在当前播放请求收到可识别的 UC 或夸克登录提示时展示登录码，最长等待 180 秒。核对站点及授权内容后再扫码。可尝试打开本机官方客户端，打不开时用另一台设备扫码。取消或过期时中断当前登录，播放器可能继续尝试其他线路。登录完成后由站点继续获取播放地址。只信任你了解的第三方插件，登录可能让插件获得账号访问权限。
+- 站点设置支持 JavaHost 提供的提示、文字、选项、按钮及部分二维码。依赖完整安卓界面、输入框或外部组件的操作仍可能失败。
+- JAR 详情优先显示能直连的线路，保留原线路和剧集编号供历史恢复。自动换线复用播放器的同集匹配和次数限制，仍可手动切换。
 - 首页可以只有分类，分类与搜索需要返回列表。缺少字段、请求被中断和确实没有内容分别显示。测速不会把没有分类和推荐的 JAR 首页标成可用。引擎能启动不代表第三方站点支持 iOS。
 
 ## 验证
 
-模拟器上运行 STVTests 中的 LocalJarTests、LocalJarAuthorizationTests、JarArchiveTests、JarProxyTests、TVBoxEngineTests 和 TVBoxRuntimeTests，验证授权、协议、文件校验、取消和代理路由。模拟器的协议测试使用可注入的响应，不会执行第三方 JAR。
+模拟器上运行 STVTests 中的 LocalJarTests、LocalJarAuthorizationTests、JarArchiveTests、JarConversionCacheTests、JarProxyTests、JarLoginTests、JarSettingsTests、JarLineTests、TVBoxEngineTests 和 TVBoxRuntimeTests，验证授权、协议、文件校验、取消和代理路由。模拟器的协议测试使用可注入的响应，不会执行第三方 JAR。
 
 真实 JVM 冒烟测试使用自写的 `STVTests/Fixtures/local-jar/Offline.java`。在 iOS 17+ 真机上运行 `LocalJarTests/testDeviceRuntimeRunsOfflineFixture`。示例只返回离线 JSON 和 .invalid 域名，无需加载公网订阅或请求媒体，示例 JAR 只进测试包。可用 JDK 17 从源码重建，以下命令中的 JAVA_HOST 指向解压后 iphoneos/Resources/JavaHost 目录。
 

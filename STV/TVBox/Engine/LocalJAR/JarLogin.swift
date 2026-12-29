@@ -1,0 +1,180 @@
+import Foundation
+
+/// JavaHost owns the browser handshake, polling, and any credentials. Only the
+/// current source's display fields cross into the native login UI.
+struct JarLoginPrompt: Equatable {
+    enum Drive: String, Decodable {
+        case uc, quark
+        var title: String { self == .uc ? "UC 浏览器" : "夸克" }
+        var host: String { self == .uc ? "su.uc.cn" : "su.quark.cn" }
+    }
+
+    private struct Record: Decodable {
+        let drive: String
+        let time: Int64
+        let signedIn: Bool?
+        let seconds: Int?
+        let content: String?
+    }
+
+    let drive: Drive
+    let url: URL
+    let expires: Date
+
+    enum Update: Equatable { case present(JarLoginPrompt), complete(Drive), unsupported }
+
+    static func decode(_ data: Data, since: Date, now: Date) -> Update? {
+        guard data.count <= 128 * 1024,
+              let record = try? JSONDecoder().decode(Record.self, from: data) else { return nil }
+        let issued = Date(timeIntervalSince1970: Double(record.time) / 1000)
+        guard issued >= since, issued <= now.addingTimeInterval(2) else { return nil }
+        if record.signedIn == true { return Drive(rawValue: record.drive).map { .complete($0) } }
+        let expires = issued.addingTimeInterval(TimeInterval(min(180, max(0, record.seconds ?? 180))))
+        guard expires > now else { return nil }
+        // A plugin can write arbitrary files. Never render arbitrary links as sign-in codes.
+        guard let drive = Drive(rawValue: record.drive),
+              let raw = record.content, raw.utf8.count <= 2_000,
+              let url = URL(string: raw), url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == drive.host,
+              url.user == nil, url.password == nil, url.port == nil, url.fragment == nil,
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.percentEncodedPath == (drive == .uc ? "/1_n0ZCv" : "/4_eMHBJ"),
+              let items = parts.queryItems, Set(items.map(\.name)).count == items.count else { return .unsupported }
+        let fields = Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })
+        guard let token = fields["token"], !token.isEmpty,
+              let client = fields["client_id"], (1...16).contains(client.utf8.count),
+              client.utf8.allSatisfy({ (48...57).contains($0) }) else { return .unsupported }
+        let allowed = drive == .uc
+            ? ["uc_param_str": "", "uc_biz_str": "S:custom|C:titlebar_fix"]
+            : ["ssb": "weblogin", "uc_param_str": "", "uc_biz_str": "S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0"]
+        for (key, value) in fields where key != "client_id" && key != "token" {
+            guard allowed[key] == value else { return .unsupported }
+        }
+        return .present(JarLoginPrompt(drive: drive, url: url, expires: expires))
+    }
+}
+
+/// One watch per live player request. There is no global directory scan and no
+/// replay after restart. The file is atomically replaced by the embedded host.
+final class JarLoginWatch {
+    enum Event: Equatable { case code(JarLoginPrompt), signedIn, ended }
+    typealias Observer = (Event) -> Void
+    private let folder: Int32
+    private let filename = "login-prompt.json"
+    private let since: Date
+    private let observe: Observer
+    private let cancel: (String) -> Void
+    private let lock = NSLock()
+    private var timer: DispatchSourceTimer?
+    private var last: JarLoginPrompt?
+    private var until: Date?
+    private var closed = false
+    private var authenticated = false
+    private var failure: String?
+
+    init(folder: URL, since: Date = Date(), observe: @escaping Observer, cancel: @escaping (String) -> Void) {
+        self.folder = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        self.since = since
+        self.observe = observe
+        self.cancel = cancel
+    }
+
+    deinit { if folder >= 0 { _ = Darwin.close(folder) } }
+
+    func start() {
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "tvbox.jar.prompt", qos: .utility))
+        t.setEventHandler { [weak self] in self?.poll() }
+        t.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(400), leeway: .milliseconds(60))
+        lock.lock()
+        defer { lock.unlock() }
+        t.resume()
+        if closed || timer != nil { t.cancel() } else { timer = t }
+    }
+
+    private func read(removeCompleted: Bool = false) -> Data? {
+        guard folder >= 0 else { return nil }
+        let fd = openat(folder, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var attrs = stat()
+        guard fstat(fd, &attrs) == 0, (attrs.st_mode & S_IFMT) == S_IFREG,
+              attrs.st_size > 0, attrs.st_size <= 128 * 1024 else { return nil }
+        guard let data = try? handle.read(upToCount: 128 * 1024 + 1) else { return nil }
+        // The host can include account fields in its final notification. Remove only
+        // this request's notification after JNI returns, preserving the plugin's own store.
+        if removeCompleted, let update = JarLoginPrompt.decode(data, since: since, now: Date()),
+           case .complete = update {
+            var current = stat()
+            if fstatat(folder, filename, &current, AT_SYMLINK_NOFOLLOW) == 0,
+               current.st_ino == attrs.st_ino, current.st_dev == attrs.st_dev {
+                _ = unlinkat(folder, filename, 0)
+            }
+        }
+        return data
+    }
+
+    func poll(now: Date = Date()) {
+        let update = read().flatMap { JarLoginPrompt.decode($0, since: since, now: now) }
+        lock.lock()
+        guard !closed, !authenticated else { lock.unlock(); return }
+        if case .complete(let drive) = update, drive == last?.drive {
+            authenticated = true
+            until = now.addingTimeInterval(20) // JavaHost automatically resumes the same play request.
+            last = nil
+            observe(.signedIn)
+            lock.unlock()
+            return
+        }
+        if let until, now >= until {
+            lock.unlock()
+            abandon("扫码已过期，请重新选择线路")
+            return
+        }
+        if case .unsupported = update {
+            lock.unlock()
+            abandon("该登录方式暂不支持，请切换线路")
+            return
+        }
+        if case .present(let prompt) = update, prompt != last {
+            last = prompt
+            until = min(prompt.expires, since.addingTimeInterval(180))
+            observe(.code(prompt))
+        }
+        lock.unlock()
+    }
+
+    var remainingMs: Int {
+        lock.lock(); defer { lock.unlock() }
+        guard !closed, let until else { return 0 }
+        return max(0, Int(until.timeIntervalSinceNow * 1000))
+    }
+
+    var reason: String? {
+        lock.lock(); defer { lock.unlock() }
+        return failure
+    }
+
+    func abandon(_ reason: String = "已取消网盘登录，请切换线路") {
+        if finish(reason) { cancel(reason) }
+    }
+
+    func close() { _ = finish(nil) }
+
+    func requestFinished() {
+        close()
+        _ = read(removeCompleted: true)
+    }
+
+    private func finish(_ reason: String?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return false }
+        closed = true
+        failure = reason
+        timer?.cancel()
+        timer = nil
+        if last != nil || authenticated { observe(.ended) }
+        last = nil
+        return true
+    }
+}

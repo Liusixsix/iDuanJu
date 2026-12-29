@@ -61,7 +61,7 @@ final class LocalJarHost: JarHost {
     // Queue before SpiderSession starts its timer. Keep a native bound as well
     // for blocking proxy calls and native work that outlives a cancelled task.
     private static let concurrency = 2
-    let operations = AsyncGate(LocalJarHost.concurrency)
+    let operations = JarRequestGate(LocalJarHost.concurrency)
     private let slots = DispatchSemaphore(value: LocalJarHost.concurrency)
 
     init(directory: URL, invoke: Invoke? = nil) {
@@ -78,8 +78,7 @@ final class LocalJarHost: JarHost {
     func spider(site: TVBoxSite, jar: String, repo: RepoRuntime, http: TVBoxHttp, uid: String, port: @escaping () -> Int) throws -> Spider {
         guard site.kind == .jar else { throw TVBoxError("不是 csp_ 站点") }
         guard adapter != nil || Self.isAvailable else { throw TVBoxError(Self.unavailableReason) }
-        try LocalJarAuthorization.verify(repo, source: jar)
-        return LocalJarSpider(self, repo, site, jar, http, uid, port)
+        return try LocalJarSpider(self, repo, site, jar, http, uid, port)
     }
 
     /// Calls execute on SpiderSession's 8 MiB thread. Bound JVM pressure during multi-site searches.
@@ -93,6 +92,34 @@ final class LocalJarHost: JarHost {
         return try Self.decode(reply)
     }
 
+    private static func failure(_ code: String, _ message: String) -> TVBoxError {
+        let reason = (code + " " + message).lowercased()
+        if reason.contains("emptycontent") || reason.contains("returned no content") || reason.contains("no video details") {
+            return TVBoxError("站点没有返回有效内容，请换一个站点或线路")
+        }
+        if reason.contains("timeout") || reason.contains("timed out") || reason.contains("deadline") {
+            return TVBoxError("站点请求超时，请重试或切换线路")
+        }
+        if reason.contains("unknownhost") || reason.contains("connectexception") || reason.contains("network request") {
+            return TVBoxError("无法连接站点，请检查网络或更换来源")
+        }
+        if reason.contains("android_screen") || reason.contains("android.app.activity") || reason.contains("startactivity") {
+            return TVBoxError("这条线路需要未适配的安卓界面，请选择其他线路")
+        }
+        if reason.contains("login") || reason.contains("sign in") || reason.contains("signed in") || reason.contains("登录") {
+            return TVBoxError("该线路需要网盘登录，请重试扫码或更换线路")
+        }
+        if reason.contains("busy") || reason.contains("stuck") {
+            return TVBoxError("该站点还在处理上一个请求，请稍后重试")
+        }
+        // Do not display plugin URLs or credentials in a player error.
+        let hint = message.isEmpty ? code : message
+        if reason.contains("://") || reason.contains("token") || reason.contains("cookie") || reason.contains("password") {
+            return TVBoxError("站点解析失败，请切换线路")
+        }
+        return TVBoxError("本机 JAR 运行失败，" + String(hint.prefix(180)))
+    }
+
     static func decode(_ raw: String) throws -> String {
         guard let obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else {
             throw TVBoxError("本机 JAR 返回格式错误")
@@ -101,7 +128,7 @@ final class LocalJarHost: JarHost {
         let message = obj["error"] as? String ?? ""
         if !code.isEmpty || !message.isEmpty {
             if code.lowercased().contains("cancel") { throw CancellationError() }
-            throw TVBoxError("本机 JAR 运行失败，" + String((message.isEmpty ? code : message).prefix(350)))
+            throw failure(code, message)
         }
         guard let result = obj["result"], !(result is NSNull) else { throw TVBoxError("JAR 站点没有返回结果") }
         if let text = result as? String { return text }

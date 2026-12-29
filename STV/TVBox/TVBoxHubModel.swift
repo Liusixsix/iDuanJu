@@ -467,6 +467,7 @@ final class VodSearch: ObservableObject {
 final class TVBoxHubModel: ObservableObject {
     @Published var mode: HubMode = .vod
     @Published var message: String?
+    @Published var jarSettings: JarSettingsPanel?
     @Published private(set) var acting = false
     // A saved station is a preference, never a request to launch native code.
     @Published private(set) var pickedSite: String?
@@ -517,11 +518,19 @@ final class TVBoxHubModel: ObservableObject {
     }
 
     private func act(_ item: VodItem) {
-        guard !acting else { return }
+        guard !acting, jarSettings == nil else { return }
         acting = true
         Task {
-            do { message = Self.reply(try await TVBoxStore.engine.action(item.uid, item.action)) } catch { message = tvboxErrorText(error) }
-            acting = false
+            defer { acting = false }
+            if let site = engine.site(item.uid)?.site, site.kind == .jar {
+                let panel = JarSettingsPanel(site.name) { [engine] event in
+                    try await engine.jarWindow(item.uid, event: event)
+                }
+                await panel.load { try await engine.action(item.uid, item.action) }
+                if panel.page.rows.isEmpty { message = panel.page.notice } else { jarSettings = panel }
+                return
+            }
+            do { message = Self.reply(try await engine.action(item.uid, item.action)) } catch { message = tvboxErrorText(error) }
         }
     }
 

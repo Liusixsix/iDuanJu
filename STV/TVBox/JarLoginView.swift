@@ -1,0 +1,114 @@
+import SwiftUI
+import CoreImage.CIFilterBuiltins
+
+/// The player and detail view can be presented independently. Use a non-key
+/// overlay in the active scene without changing their navigation or lifecycle.
+@MainActor
+final class JarLoginPresenter {
+    static let shared = JarLoginPresenter()
+    private var window: UIWindow?
+    private var request: String?
+    private var skip: (() -> Void)?
+
+    func update(_ event: JarLoginWatch.Event, request id: String, site: String, cancel: @escaping () -> Void) {
+        switch event {
+        case .code(let prompt):
+            guard prompt.expires > Date(), let scene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive && $0.windows.contains(where: \.isKeyWindow) }) else {
+                cancel()
+                return
+            }
+            // Never replace a pending approval with a code from a different site.
+            if let request, request != id { cancel(); return }
+            self.request = id
+            skip = cancel
+            let content = JarLoginView(prompt: prompt, site: site) { [weak self] in
+                guard let self, self.request == id else { return }
+                self.skip?()
+                self.dismiss(id)
+            }
+            let overlay = window ?? UIWindow(windowScene: scene)
+            let controller = UIHostingController(rootView: content)
+            controller.view.backgroundColor = .clear
+            controller.view.accessibilityViewIsModal = true
+            overlay.rootViewController = controller
+            overlay.backgroundColor = .clear
+            overlay.windowLevel = .normal + 1
+            overlay.isHidden = false
+            window = overlay
+        case .ended, .signedIn: dismiss(id)
+        }
+    }
+
+    private func dismiss(_ id: String) {
+        guard request == id else { return }
+        window?.isHidden = true
+        window?.rootViewController = nil
+        window = nil
+        request = nil
+        skip = nil
+    }
+}
+
+private struct JarLoginView: View {
+    let prompt: JarLoginPrompt
+    let site: String
+    let cancel: () -> Void
+    @Environment(\.scenePhase) private var phase
+    @State private var failedToOpen = false
+
+    static func qr(_ url: URL) -> CGImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(url.absoluteString.utf8)
+        filter.correctionLevel = "M"
+        guard let image = filter.outputImage else { return nil }
+        return CIContext().createCGImage(image, from: image.extent)
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.54).ignoresSafeArea()
+            ViewThatFits(in: .vertical) {
+                panel
+                ScrollView { panel }.frame(maxWidth: 358, maxHeight: 500)
+            }
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
+            .padding(20)
+        }
+        .accessibilityIdentifier("tvbox.jar.login")
+    }
+
+    private var panel: some View {
+        VStack(spacing: 13) {
+            Text("\(prompt.drive.title)扫码登录").font(.headline)
+            Text("「\(String(site.prefix(44)))」的这条线路需要登录。请核对官方客户端显示的授权信息，扫码后站点可使用你的网盘账号。")
+                .font(.footnote).foregroundStyle(.secondary)
+            Group {
+                if phase == .active, let qr = Self.qr(prompt.url) {
+                    Image(decorative: qr, scale: 1).interpolation(.none).resizable()
+                        .padding(16).background(Color.white)
+                        .accessibilityLabel("\(prompt.drive.title)登录二维码")
+                } else { Color.secondary.opacity(0.1) }
+            }
+            .frame(width: 200, height: 200)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            Text(timerInterval: prompt.expires.addingTimeInterval(-180)...prompt.expires, countsDown: true)
+                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            if failedToOpen {
+                Text("未能打开客户端，请用另一台设备的\(prompt.drive.title)扫码。").font(.footnote)
+            } else {
+                Button("用\(prompt.drive.title)打开") {
+                    // No web fallback, pasteboard, external QR service or automatic navigation.
+                    UIApplication.shared.open(prompt.url, options: [.universalLinksOnly: true]) { ok in
+                        if !ok { failedToOpen = true }
+                    }
+                }.buttonStyle(.borderedProminent)
+            }
+            Button("取消本次登录", role: .cancel, action: cancel)
+                .accessibilityIdentifier("tvbox.jar.cancelLogin")
+        }
+        .multilineTextAlignment(.center)
+        .padding(20)
+        .frame(maxWidth: 358)
+    }
+}

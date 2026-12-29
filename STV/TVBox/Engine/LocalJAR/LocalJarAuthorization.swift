@@ -45,16 +45,37 @@ enum LocalJarAuthorization {
         grants[repoID] = allowed ? ["config": fingerprint(config)] : nil
     }
 
+    /// A RepoRuntime holds a value snapshot. Compute its potentially large
+    /// configuration signature once per spider, never cache authorization itself.
+    struct Verifier {
+        fileprivate let repo: RepoRuntime
+        fileprivate let signature: String
+        fileprivate let urlKey: String
+
+        init(_ repo: RepoRuntime, source: String) {
+            self.repo = repo
+            signature = fingerprint(repo.config)
+            urlKey = digest(SpiderRef.parse(source).url)
+        }
+
+        func check(file: URL? = nil) throws {
+            try LocalJarAuthorization.verify(self, file: file)
+        }
+    }
+
+    static func verify(_ repo: RepoRuntime, source: String, file: URL? = nil) throws {
+        try Verifier(repo, source: source).check(file: file)
+    }
+
     /// Pin the first verified bytes at each URL for the duration of this grant.
     /// Includes mutable URLs and imports with no checksum in the configuration.
-    static func verify(_ repo: RepoRuntime, source: String, file: URL? = nil) throws {
-        let signature = fingerprint(repo.config)
+    private static func verify(_ verifier: Verifier, file: URL?) throws {
+        let repo = verifier.repo, signature = verifier.signature, urlKey = verifier.urlKey
         lock.lock()
         defer { lock.unlock() }
         guard repo.trusted, !signature.isEmpty, var grant = grants[repo.id],
               grant["config"] == signature else { throw TVBoxError("请先信任当前配置并允许本机运行 JAR") }
         guard let file else { return }
-        let urlKey = digest(SpiderRef.parse(source).url)
         // JarArchive returns a content-addressed filename after verifying its bytes.
         if let pinned = grant[urlKey] {
             guard pinned == file.lastPathComponent else { throw TVBoxError("JAR 文件已变更，请核实来源后关闭并重新启用本机 JAR") }

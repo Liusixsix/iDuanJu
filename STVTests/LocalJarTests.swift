@@ -77,7 +77,7 @@ final class LocalJarTests: XCTestCase {
         let p = try requests.map { try XCTUnwrap($0["params"] as? [String: Any]) }
         guard p.count == 7 else { return XCTFail("Wrong number of JavaHost calls") }
         let deadlines = try requests.prefix(6).map { try XCTUnwrap($0["deadline"] as? Int) }
-        XCTAssertEqual(deadlines, [90, 90, 90, 60, 60, 60], "warm, home, category, search, detail, play")
+        XCTAssertEqual(deadlines, [90, 90, 90, 15, 15, 15], "warm, home, category, search, detail, play")
         XCTAssertEqual(p[0]["_warm"] as? Bool, true)
         XCTAssertTrue(p[1].isEmpty)
         XCTAssertEqual(p[2] as? [String: String], ["t": "2", "pg": "3", "filters": #"{"year":"2024"}"#])
@@ -87,7 +87,7 @@ final class LocalJarTests: XCTestCase {
         XCTAssertEqual(p[6]["spiderAction"] as? String, "settings")
     }
 
-    func testLongerSiteTimeoutReachesEachJavaHostRequest() throws {
+    func testExtendedColdTimeoutDoesNotDelayFailedInteractiveRequests() throws {
         var slow = site
         slow.timeoutMs = 120_000
         let custom = TVBoxConfig(spider: config.spider, sites: [slow])
@@ -110,7 +110,7 @@ final class LocalJarTests: XCTestCase {
         _ = try spider.searchContent(key: "示例", quick: false, pg: "1")
         _ = try spider.detailContent(ids: ["1"])
         _ = try spider.playerContent(flag: "线路", id: "1", vipFlags: [])
-        XCTAssertEqual(deadlines, Array(repeating: 120, count: 6))
+        XCTAssertEqual(deadlines, [120, 120, 120, 20, 20, 20])
     }
 
     func testMissingListsAndPluginErrorsAreNotEmptySearchResults() throws {

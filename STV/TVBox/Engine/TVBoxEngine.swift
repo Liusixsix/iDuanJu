@@ -305,7 +305,7 @@ final class TVBoxEngine {
         return ext.replacingOccurrences(of: "clan://localhost/", with: "http://127.0.0.1:\(proxyPort)/file/")
     }
 
-    private func call<T>(_ ref: SiteRef, _ what: String, jar: LocalJarOperation = .request,
+    private func call<T>(_ ref: SiteRef, _ what: String, jar: LocalJarOperation = .request, interactive: Bool = true,
                          _ block: @escaping (Spider) throws -> T) async throws -> T {
         func invoke(_ ms: Int) async throws -> T {
             do { return try await session(ref).call(ms, what, block) }
@@ -314,7 +314,7 @@ final class TVBoxEngine {
         guard ref.site.kind == .jar, let host = platform.jar as? LocalJarHost else {
             return try await invoke(ref.site.timeoutMs)
         }
-        return try await host.operations.run {
+        return try await host.operations.run(interactive: jar == .request && interactive) {
             try Task.checkCancellation()
             return try await invoke(jar.watchdogMs(ref.site))
         }
@@ -458,7 +458,7 @@ final class TVBoxEngine {
 
     private func hit(_ ref: SiteRef, _ uid: String, _ key: String) async throws -> SearchHit {
         do {
-            let text = try await call(ref, "搜索") { try $0.searchContent(key: key, quick: ref.site.quickSearch, pg: "1") }
+            let text = try await call(ref, "搜索", interactive: false) { try $0.searchContent(key: key, quick: ref.site.quickSearch, pg: "1") }
             return SearchHit(ref: ref, items: VodMapper.items(try VodMapper.root(text, "搜索"), uid, fixer(ref)), error: nil)
         } catch {
             try Task.checkCancellation()
@@ -476,6 +476,19 @@ final class TVBoxEngine {
         try await call(try need(uid), "操作") { try $0.action(action) }
     }
 
+    /// Closing a setting must never reload a removed or revoked JAR.
+    func jarWindow(_ uid: String, event: [String: Any]) async throws -> String {
+        guard let ref = site(uid), ref.site.kind == .jar, let kind = event["kind"] as? String,
+              ["poll", "closeAll", "click", "item"].contains(kind),
+              let existing = locked({ sessions[ref.repo.id + "/" + ref.uid] }), existing.ready, !existing.dead else {
+            throw TVBoxError("设置窗口已关闭")
+        }
+        return try await existing.call(8_000, "站点设置") { spider in
+            guard let local = spider as? LocalJarSpider else { throw TVBoxError("站点不支持本机设置") }
+            return try local.window(event)
+        }
+    }
+
     func resolve(_ uid: String, _ ep: HGEpisode) async throws -> HGResolvedVideo {
         guard let e = TVBoxId.parseEpisode(ep.vid) else { throw ProviderError.invalid("剧集编号无效") }
         let ref = try need(uid)
@@ -483,7 +496,10 @@ final class TVBoxEngine {
         if (media?.string("id") ?? "").isEmpty {
             // an episode restored from history has no media: it is looked up again
             let d = try await detail(uid, e.id)
-            media = e.line < d.lines.count && e.index < d.lines[e.line].episodes.count ? d.lines[e.line].episodes[e.index].media.flatMap { LenientJson.objectOrNull($0) } : nil
+            // JAR lines may be displayed in a different order from their persisted ids.
+            if let line = d.lines.first(where: { $0.id == String(e.line) }), line.episodes.indices.contains(e.index) {
+                media = line.episodes[e.index].media.flatMap { LenientJson.objectOrNull($0) }
+            }
         }
         guard let m = media, !m.string("id").isEmpty else { throw TVBoxError("站点没有给出这一集的播放地址") }
         return try await play(ref, ep.vid, m.string("f"), m.string("id"))
@@ -500,18 +516,26 @@ final class TVBoxEngine {
         }
         if text.trimmed.isEmpty { throw ProviderError.upstream("站点没有返回播放信息") }
         let r = try PlayerResult.parse(text)
+        let localJar = ref.site.kind == .jar && platform.jar is LocalJarHost
         var manual: ParseChain.Manual?
-        if r.parse == 1, ref.site.kind.isCode, (try? await call(ref, "校验", { try $0.manualVideoCheck() })) ?? false {
+        if !localJar, r.parse == 1, ref.site.kind.isCode, (try? await call(ref, "校验", { try $0.manualVideoCheck() })) ?? false {
             manual = { [weak self] u in (try? await self?.call(ref, "校验") { try $0.isVideoFormat(u) }) ?? false }
         }
-        let parsed = try await chain(ref.repo, config.jarOf(ref.site)).resolve(r, flag, click: ref.site.click, manual: manual)
+        let parsed = try await chain(ref.repo, config.jarOf(ref.site)).resolve(r, flag, click: ref.site.click, localJar: localJar, manual: manual)
         let fix = fixer(ref)
         let subs = r.subs.map { s -> HGSubtitle in var c = s; c.url = fix(s.url); return c }
         let headers = ref.site.headers.merging(parsed.headers) { $1 }
         var streams: [HGStream] = [], refused: Error?
         for (i, u) in parsed.urls.enumerated() {
             let name = u.name.nonEmptyOr(parsed.urls.count > 1 ? "画质 \(i + 1)" : parsed.via.nonEmptyOr(flag))
-            do { if let s = try stream(ref.repo, "tvb\(i)", name, TVBoxUrl.vod(fix(u.url)), headers, subs, r.format) { streams.append(s) } } catch { refused = error }
+            do {
+                let local = localJar && JarProxy.isPlaybackRoute(u.url)
+                let input = local ? try JarProxy.playback(u.url, port: proxyPort, siteKey: ref.uid) : TVBoxUrl.vod(fix(u.url))
+                guard var s = try stream(ref.repo, "tvb\(i)", name, input, headers, subs, r.format) else { continue }
+                // These are remote-server headers. LocalProxy accepts only its own host and origin.
+                if local { s.headers = s.headers.filter { !["host", "origin"].contains($0.key.lowercased()) } }
+                streams.append(s)
+            } catch { refused = error }
         }
         guard let first = streams.first else { throw refused ?? ProviderError.upstream(r.message.nonEmptyOr("没有可播放的地址")) }
         return HGResolvedVideo(vid: vid, url: first.url, key: nil, duration: nil, expiresAt: nil, err: nil, streams: streams, danmaku: r.danmaku.nilIfEmpty.map(fix))

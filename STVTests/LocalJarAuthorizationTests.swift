@@ -55,6 +55,18 @@ final class LocalJarAuthorizationTests: XCTestCase {
         XCTAssertThrowsError(try LocalJarAuthorization.verify(runtime, source: old.config.spider))
     }
 
+    func testReusableVerifierRechecksPinAndRevocation() throws {
+        let id = UUID().uuidString, config = fixture()
+        let runtime = RepoRuntime(id, "test", config, trusted: true, allowPrivate: false)
+        let check = LocalJarAuthorization.Verifier(runtime, source: config.spider)
+        XCTAssertThrowsError(try check.check())
+        LocalJarAuthorization.setAllowed(true, for: id, config: config)
+        try check.check(file: URL(fileURLWithPath: "/a.jar"))
+        XCTAssertThrowsError(try check.check(file: URL(fileURLWithPath: "/b.jar")))
+        LocalJarAuthorization.setAllowed(false, for: id, config: config)
+        XCTAssertThrowsError(try check.check(file: URL(fileURLWithPath: "/a.jar")))
+    }
+
     func testGrantIsBoundToRepoAndCanBeRevoked() {
         let id = UUID().uuidString, other = UUID().uuidString, config = fixture()
         defer { LocalJarAuthorization.setAllowed(false, for: id, config: config) }

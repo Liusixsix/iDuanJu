@@ -271,6 +271,21 @@ final class SpiderSession {
         }
     }
 
+    private func expire<T>(_ call: Call<T>, _ ms: Int, _ what: String) {
+        guard !call.resolved else { return }
+        // JavaHost extends its own deadline only while a sign-in is active.
+        // Follow the same bounded grace period without slowing unrelated requests.
+        if kind == .jar, let local = spider as? LocalJarSpider, local.loginWaitMs > 0 {
+            SpiderClock.after(min(500, max(50, local.loginWaitMs))) { [weak self, weak call] in
+                if let call { self?.expire(call, ms, what) }
+            }
+            return
+        }
+        if call.resolve(.failure(SpiderTimeout("「\(name)」\(what) 超时（\(max(1, ms / 1000)) 秒）"))) {
+            stop(call)
+        }
+    }
+
     private func start<T>(_ call: Call<T>, _ timeoutMs: Int, _ what: String, _ block: @escaping (Spider) throws -> T) {
         if dead { _ = call.resolve(.failure(SpiderStopped("「\(name)」已停止"))); return }
         let name = self.name
@@ -282,10 +297,7 @@ final class SpiderSession {
             }?.resume()
             call.lock.lock(); call.running = true; call.lock.unlock()
             // also ends a call nobody waits for any more
-            let deadline = SpiderClock.after(timeoutMs) {
-                _ = call.resolve(.failure(SpiderTimeout("「\(name)」\(what) 超时（\(max(1, timeoutMs / 1000)) 秒）")))
-                self.stop(call)
-            }
+            let deadline = SpiderClock.after(timeoutMs) { self.expire(call, timeoutMs, what) }
             let result: Result<T, Error>
             do { result = .success(try block(try ensure())) } catch { result = .failure(Self.readable(name, error)) }
             deadline.cancel()

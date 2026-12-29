@@ -9,16 +9,20 @@ enum LocalJarOperation {
 
     func seconds(_ site: TVBoxSite) -> Int {
         let configured = (min(150_000, max(0, site.timeoutMs)) + 999) / 1000
-        return max(self == .request ? 60 : 90, configured)
+        // Keep a cold DEX load viable. Once initialized, bound failed lookups
+        // instead of holding the player for a full minute per candidate.
+        if self == .request { return min(20, max(10, configured)) }
+        return max(90, configured)
     }
 
     func watchdogMs(_ site: TVBoxSite) -> Int {
-        seconds(site) * 1000 + 5_000 + (self == .initialize ? Self.downloadMs : 0)
+        seconds(site) * 1000 + (self == .request ? 2_000 : 5_000) + (self == .initialize ? Self.downloadMs : 0)
     }
 }
 
 /// One source on a serial SpiderSession thread. Only interrupt() runs concurrently.
 final class LocalJarSpider: Spider {
+    private let authorization: LocalJarAuthorization.Verifier
     private let host: LocalJarHost
     private let repo: RepoRuntime
     private let site: TVBoxSite
@@ -30,12 +34,24 @@ final class LocalJarSpider: Spider {
     private let lock = NSLock()
     private var stopped = false
     private var current: String?
+    private var login: JarLoginWatch?
+    private var preparedActivity = false
+
+    var loginWaitMs: Int {
+        lock.lock()
+        let active = login
+        lock.unlock()
+        return active?.remainingMs ?? 0
+    }
     private var file: URL?
     private var base: [String: Any] = [:]
     private var detailID = ""
 
     init(_ host: LocalJarHost, _ repo: RepoRuntime, _ site: TVBoxSite, _ source: String, _ http: TVBoxHttp,
-         _ uid: String, _ port: @escaping () -> Int) {
+         _ uid: String, _ port: @escaping () -> Int) throws {
+        let verifier = LocalJarAuthorization.Verifier(repo, source: source)
+        try verifier.check()
+        authorization = verifier
         self.host = host
         self.repo = repo
         self.site = site
@@ -54,10 +70,15 @@ final class LocalJarSpider: Spider {
         let session = LocalJarAuthorization.digest([runtime, uid, site.api, ext].map { "\($0.utf8.count):\($0)" }.joined())
         let runtimeDir = host.directory.appendingPathComponent("runtimes/" + runtime)
         let siteDir = host.directory.appendingPathComponent("sites/" + session)
-        for dir in [runtimeDir, siteDir] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        let conversion = JarConversionCache(runtime: runtimeDir)
+        for dir in [runtimeDir, siteDir, conversion.directory] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
         base = ["runtime": runtime, "runtimeCache": runtimeDir.path, "jar": jar.path, "session": session,
-                "cache": siteDir.path, "key": site.key, "api": site.api, "ext": ext]
+                "conversionCache": conversion.directory.path, "cache": siteDir.path, "key": site.key, "api": site.api, "ext": ext]
         _ = try call(["_warm": true], seconds: LocalJarOperation.initialize.seconds(site))
+        conversion.schedule(host: host, jar: jar, api: site.api, source: source, config: repo.config) { [weak self] in
+            guard let self else { throw CancellationError() }
+            try self.check()
+        }
     }
 
     private func check() throws {
@@ -65,7 +86,7 @@ final class LocalJarSpider: Spider {
         let cancelled = stopped
         lock.unlock()
         if cancelled { throw CancellationError() }
-        try LocalJarAuthorization.verify(repo, source: source, file: file)
+        try authorization.check(file: file)
     }
 
     private func call(_ params: [String: Any], seconds: Int? = nil) throws -> String {
@@ -75,11 +96,52 @@ final class LocalJarSpider: Spider {
         input["params"] = params
         input["request"] = id
         input["deadline"] = seconds ?? LocalJarOperation.request.seconds(site)
+        let watch: JarLoginWatch?
+        if params["play"] != nil, let folder = base["cache"] as? String {
+            watch = JarLoginWatch(folder: URL(fileURLWithPath: folder), observe: { [weak self] event in
+                DispatchQueue.main.async { [weak self] in
+                    if case .code = event, self?.isCurrent(id) != true { return }
+                    JarLoginPresenter.shared.update(event, request: id, site: self?.site.name ?? "") { [weak self] in
+                        self?.cancelLogin(id)
+                    }
+                }
+            }, cancel: { [weak self] _ in
+                if let self, self.isCurrent(id) { self.host.cancel(id) }
+            })
+        } else { watch = nil }
         lock.lock()
         current = id
+        login = watch
         lock.unlock()
-        defer { lock.lock(); current = nil; lock.unlock() }
-        return try host.request(input, check: check)
+        defer {
+            lock.lock(); current = nil; login = nil; lock.unlock()
+            watch?.requestFinished()
+        }
+        watch?.start()
+        do {
+            let value = try host.request(input, check: check)
+            if let reason = watch?.reason { throw TVBoxError(reason) }
+            return value
+        } catch {
+            if let reason = watch?.reason { throw TVBoxError(reason) }
+            throw error
+        }
+    }
+
+    private func isCurrent(_ id: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return current == id && !stopped
+    }
+
+    private func cancelLogin(_ id: String) {
+        lock.lock()
+        let active = current == id ? login : nil
+        lock.unlock()
+        active?.abandon()
+    }
+
+    func window(_ event: [String: Any]) throws -> String {
+        try call(["spiderUI": event], seconds: 6)
     }
 
     /// An inner plugin error or a missing list must not become a cached empty page.
@@ -127,7 +189,14 @@ final class LocalJarSpider: Spider {
     }
 
     func play(flag: String, id: String, detail: String) throws -> String {
-        try call(["flag": flag, "play": id, "detailID": detail])
+        // A read-only state poll asks JavaHost to create its emulated Activity.
+        // No arbitrary action, link or click is dispatched on the user's behalf.
+        if !preparedActivity, host === LocalJarHost.shared {
+            preparedActivity = true
+            _ = try? window(["kind": "poll"])
+            try check()
+        }
+        return try call(["flag": flag, "play": id, "detailID": detail])
     }
 
     func action(_ action: String) throws -> String { try call(["spiderAction": action]) }
@@ -145,7 +214,9 @@ final class LocalJarSpider: Spider {
         lock.lock()
         let id = stopped ? nil : current
         stopped = true
+        let watch = login
         lock.unlock()
+        watch?.close()
         host.archive.cancel(tag: tag)
         if let id { host.cancel(id) }
     }

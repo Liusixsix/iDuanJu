@@ -66,12 +66,14 @@ struct TVBoxHubView: View {
             .overlay { if hub.acting { DSBusyOverlay(label: "正在执行…") } }
             .animation(DS.panel, value: hub.acting)
             .sheet(isPresented: $picking) { if let repo = s.repo { picker(repo, s) } }
+            .sheet(item: $hub.jarSettings) { JarSettingsView(panel: $0) }
             .tvboxTrustDialog($asking)
             .tvboxJarDialog($authorizing)
             .dsDialog("提示", isPresented: Binding(get: { hub.message != nil }, set: { if !$0 { hub.message = nil } }), message: hub.message) {
                 [.primary("知道了", disabled: { false }, {})]
             }
             .compatOnChange(of: s.stamp) {
+                hub.jarSettings = nil
                 hub.pickedJarStamp = nil
                 hub.search.clear()
             }

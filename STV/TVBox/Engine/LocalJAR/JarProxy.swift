@@ -5,15 +5,30 @@ import Foundation
 enum JarProxy {
     private static let limit = 20_000_000 // CloudDriveBridge.PROXY_ANSWER_LIMIT
     private static let routeError = TVBoxError("JAR 代理地址无效或不受支持")
+    private static let relativePrefixes = ["proxy://?", "proxy://", "/proxy?", "proxy?", "?"]
+
+    /// Identify candidates before web parsing. localURL still validates the exact
+    /// port, path, site and query before any of them can become a playback URL.
+    static func isPlaybackRoute(_ url: String) -> Bool {
+        relativePrefixes.contains { url.hasPrefix($0) } ||
+            url.hasPrefix("http://127.0.0.1:") || url.hasPrefix("http://localhost:")
+    }
+
+    static func playback(_ raw: String, port: Int, siteKey: String) throws -> TVBoxUrl.Stream {
+        // Separate the player's optional |User-Agent=... suffix before encoding the query.
+        guard raw.utf8.count <= 65536, !hasControls(raw) else { throw routeError }
+        let source = TVBoxUrl.vod(raw)
+        let url = try localURL(source.url, port: port, siteKey: siteKey)
+        return TVBoxUrl.Stream(url: url, headers: source.headers, label: source.label)
+    }
 
     /// Only the standard /proxy endpoint may target the app's own listener.
     /// The site is selected by the caller, never by a value supplied by the JAR.
     static func localURL(_ raw: String, port: Int, siteKey: String) throws -> String {
         guard (1...65535).contains(port), !siteKey.isEmpty, raw.utf8.count <= 65536,
               !raw.contains("#"), !raw.contains("\\"), !hasControls(raw) else { throw routeError }
-        let prefixes = ["proxy://", "/proxy?", "proxy?", "?",
-                        "http://127.0.0.1:9978/proxy?", "http://localhost:9978/proxy?",
-                        "http://127.0.0.1:\(port)/proxy?", "http://localhost:\(port)/proxy?"]
+        let prefixes = relativePrefixes + ["http://127.0.0.1:9978/proxy?", "http://localhost:9978/proxy?",
+                                           "http://127.0.0.1:\(port)/proxy?", "http://localhost:\(port)/proxy?"]
         guard let prefix = prefixes.first(where: { raw.hasPrefix($0) }) else { throw routeError }
         var query = RT.query(String(raw.dropFirst(prefix.count)))
         if query["jarLocal"] != nil {

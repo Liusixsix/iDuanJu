@@ -148,7 +148,7 @@ struct ParseChain {
     }
 
     /// `manual` = the spider asked to judge sniffed requests itself.
-    func resolve(_ r: PlayerResult, _ flag: String, click: String = "", manual: Manual? = nil) async throws -> ParsedVideo {
+    func resolve(_ r: PlayerResult, _ flag: String, click: String = "", localJar: Bool = false, manual: Manual? = nil) async throws -> ParsedVideo {
         guard let first = r.urls.first?.url else { throw ProviderError.upstream(r.message.nonEmptyOr("站点没有返回播放地址")) }
         if let p = TVBoxUrl.p2p(first) { throw TVBoxError("\(p) 链接需要 P2P 内核，暂不支持") }
         let ctx = Ctx(headers: r.headers, flag: flag.nonEmptyOr(r.flag), scripts: [r.click, click].filter { !$0.trimmed.isEmpty }, manual: manual)
@@ -161,7 +161,8 @@ struct ParseChain {
         if r.jx == 1 { return try await parses(first, ctx) }
         if r.parse == 0 { return ParsedVideo(urls: r.urls.map { PlayUrl(name: $0.name, url: r.playUrl + $0.url) }, headers: r.headers) }
         if r.playUrl.isEmpty, !flag.isEmpty, config.flags.contains(where: { $0.caseInsensitiveCompare(flag) == .orderedSame }) { return try await parses(first, ctx) }
-        if r.playUrl.isEmpty, TVBoxUrl.isVideo(TVBoxUrl.vod(first).url) || (!r.parseGiven && ownProxy(first)) { return ParsedVideo(urls: r.urls, headers: r.headers) }
+        let proxy = localJar ? JarProxy.isPlaybackRoute(first) : ownProxy(first)
+        if r.playUrl.isEmpty, TVBoxUrl.isVideo(TVBoxUrl.vod(first).url) || (!r.parseGiven && proxy) { return ParsedVideo(urls: r.urls, headers: r.headers) }
         return try await sniff(r.playUrl + first, r.headers, ctx)
     }
 
