@@ -9,6 +9,55 @@ final class RestoredSourceTests: XCTestCase {
         return try MacCMSProvider.parseDetail(response, series: item, source: source)
     }
 
+    @MainActor func testMissingPluginCleanupAndRestoreKeepDisabledCMSAndTVBox() async throws {
+        let library = LibraryStore.shared, gate = SourceGate.shared
+        let defaults = UserDefaults.standard
+        let oldCMS = gate.enableCMS, oldTVBox = gate.showTVBoxTab
+        let keys = ["stv.progress", "stv.progressMeta", "stv.favorites", "stv.favoritesMeta", "stv.cms.sites"]
+        library.flush()
+        let saved = keys.map { defaults.data(forKey: $0) }
+        defer {
+            for (key, value) in zip(keys, saved) { defaults.set(value, forKey: key) }
+            library.reloadFromDefaults()
+            CMSStore.shared.reloadFromDefaults()
+            gate.setEnableCMS(oldCMS)
+            gate.setShowTVBoxTab(oldTVBox)
+        }
+        for key in keys { defaults.removeObject(forKey: key) }
+        library.reloadFromDefaults()
+        let site = CMSSite(key: "mixed-cms", name: "离线", api: "https://cms.example.invalid/api")
+        defaults.set(try JSONEncoder().encode([site]), forKey: "stv.cms.sites")
+        CMSStore.shared.reloadFromDefaults()
+        gate.setEnableCMS(false)
+        gate.setShowTVBoxTab(false)
+        let plugin = HGSeries(source: .plugin("missing.fixture"), seriesId: "42", title: "旧插件", cover: "")
+        let keep = [
+            HGSeries(source: .cms(site.key), seriesId: "42", title: "采集", cover: ""),
+            HGSeries(source: .tvbox("mixed-vod"), seriesId: "42", title: "点播", cover: ""),
+            HGSeries(source: .tvboxLive("mixed-live"), seriesId: "mixed-live", title: "直播", cover: "")
+        ]
+        let records = [plugin] + keep
+        for item in records { library.record(item, index: 0, ep: 1, seconds: 5, duration: 60) }
+        _ = library.mergeCloudFavorites(records.map { ($0, 1234) })
+        library.flush()
+        let stale = try await AppBackup.createBackupData()
+        let missing = try XCTUnwrap(library.missingPluginRecords.first)
+        XCTAssertEqual(missing.favorites, [plugin.id])
+        XCTAssertEqual(missing.history, [plugin.id])
+        XCTAssertTrue(library.clearMissingPluginRecords(missing))
+        let summary = try await AppBackup.restore(from: stale)
+        XCTAssertEqual(summary.cmsSites, 1)
+        XCTAssertEqual(summary.favorites, 0)
+        XCTAssertEqual(summary.history, 0)
+        XCTAssertEqual(Set(library.allFavorites.map(\.id)), Set(keep.map(\.id)))
+        XCTAssertEqual(Set(library.progress.keys), Set(keep.map(\.id)))
+        let current = try await AppBackup.createBackupData()
+        let archive = try AppBackup.decodeArchive(current)
+        let ids = Set(keep.map { LibraryStore.portableSid(for: $0) })
+        XCTAssertEqual(Set(archive.portable?.favorites?.map(\.sid) ?? []), ids)
+        XCTAssertEqual(Set(archive.portable?.progress?.map(\.sid) ?? []), ids)
+    }
+
     func testSparseReversedAndMixedLabels() throws {
         let d = try detail("第1集$https://a.example/1.mp4#第2集$https://a.example/2.mp4#第3集$https://a.example/3.mp4$$$EP03$https://b.example/3.mp4#01$https://b.example/1.mp4")
         XCTAssertEqual(d.episodes.map(\.title), ["第1集", "第2集", "第3集"])
