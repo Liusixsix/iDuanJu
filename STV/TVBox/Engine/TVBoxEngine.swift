@@ -225,7 +225,8 @@ final class TVBoxEngine {
         var idle: [SpiderSession] = []
         let s = locked { () -> SpiderSession in
             if let s = sessions[key], !s.dead { return s }
-            let fresh = SpiderSession(site.name, kind: site.kind, create: { [weak self] in
+            let timeout = site.kind == .jar ? LocalJarOperation.initialize.watchdogMs(site) : 45_000
+            let fresh = SpiderSession(site.name, initTimeoutMs: timeout, kind: site.kind, create: { [weak self] in
                 guard let self else { throw SpiderStopped("「\(site.name)」已停止") }
                 return try self.create(repo, site, uid, jar)
             }, begin: { [weak self] in try self?.begin($0, site) })
@@ -304,10 +305,19 @@ final class TVBoxEngine {
         return ext.replacingOccurrences(of: "clan://localhost/", with: "http://127.0.0.1:\(proxyPort)/file/")
     }
 
-    private func call<T>(_ ref: SiteRef, _ what: String, timeoutMs: Int? = nil, _ block: @escaping (Spider) throws -> T) async throws -> T {
-        let t = timeoutMs ?? ref.site.timeoutMs
-        // a session evicted between lookup and use is simply started again
-        do { return try await session(ref).call(t, what, block) } catch is SpiderStopped { return try await session(ref).call(t, what, block) }
+    private func call<T>(_ ref: SiteRef, _ what: String, jar: LocalJarOperation = .request,
+                         _ block: @escaping (Spider) throws -> T) async throws -> T {
+        func invoke(_ ms: Int) async throws -> T {
+            do { return try await session(ref).call(ms, what, block) }
+            catch is SpiderStopped { return try await session(ref).call(ms, what, block) }
+        }
+        guard ref.site.kind == .jar, let host = platform.jar as? LocalJarHost else {
+            return try await invoke(ref.site.timeoutMs)
+        }
+        return try await host.operations.run {
+            try Task.checkCancellation()
+            return try await invoke(jar.watchdogMs(ref.site))
+        }
     }
 
     /// Loads a site's spider ahead of use (last-used site at app start).
@@ -386,7 +396,7 @@ final class TVBoxEngine {
             try await swr(uid, "home", force, usable: { (h: VodHome) in !h.categories.isEmpty || !h.items.isEmpty }, map: { text in
                 VodMapper.home(try VodMapper.root(text, "首页"), uid, ref.site.categories, fix)
             }, emit: show, load: {
-                let o = try VodMapper.root(try await call(ref, "首页") { try $0.homeContent(filter: ref.site.filterable) }, "首页")
+                let o = try VodMapper.root(try await call(ref, "首页", jar: .browse) { try $0.homeContent(filter: ref.site.filterable) }, "首页")
                 // the recommended rail is a second call for most spiders; its failure or delay never hides the categories
                 let cms = ref.site.kind == .cmsJson || ref.site.kind == .cmsXml
                 if cms || (o.optJSONArray("list") ?? []).isEmpty {
@@ -410,7 +420,7 @@ final class TVBoxEngine {
         stream { [self] emit in
             let ref = try need(uid)
             let fix = fixer(ref)
-            let load = { () async throws -> String in try await self.call(ref, "分类") { try $0.categoryContent(tid: tid, pg: String(page), filter: ref.site.filterable, extend: ref.site.filterable ? extend : [:]) } }
+            let load = { () async throws -> String in try await self.call(ref, "分类", jar: .browse) { try $0.categoryContent(tid: tid, pg: String(page), filter: ref.site.filterable, extend: ref.site.filterable ? extend : [:]) } }
             if page > 1 {
                 emit(Snapshot(value: VodMapper.page(try VodMapper.root(try await load(), "分类"), uid, page, fix), fresh: true))
                 return
@@ -581,8 +591,11 @@ final class TVBoxEngine {
         let ref = try need(uid)
         let filter = !ref.site.kind.isCode
         let t = DispatchTime.now().uptimeNanoseconds
-        let text = try await call(ref, "测速") { try $0.homeContent(filter: filter && ref.site.filterable) }
+        let text = try await call(ref, "测速", jar: .browse) { try $0.homeContent(filter: filter && ref.site.filterable) }
         let root = try VodMapper.root(text, "测速")
+        if ref.site.kind == .jar, root.optJSONArray("class")?.isEmpty != false, root.optJSONArray("list")?.isEmpty != false {
+            throw TVBoxError("本站没有返回分类或推荐内容")
+        }
         guard root.optJSONArray("class") != nil || root.optJSONArray("list") != nil || root.optJSONObject("filters") != nil else {
             throw TVBoxError("无有效首页数据")
         }

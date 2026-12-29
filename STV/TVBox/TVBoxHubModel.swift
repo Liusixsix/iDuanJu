@@ -36,7 +36,7 @@ final class VodFeed: ObservableObject {
     private var seen = Set<String>()
     private var job: Task<Void, Never>?
     /// Load in charge: an older one that is still winding down writes nothing.
-    private var turn = 0
+    private(set) var turn = 0
     private var running = false
     private var loadingPage = 0
     /// The first page was given up before it was up to date.
@@ -44,7 +44,12 @@ final class VodFeed: ObservableObject {
     private let uid: String
     private let key: FeedKey
 
-    init(_ uid: String, _ key: FeedKey) { self.uid = uid; self.key = key }
+    private let engine: TVBoxEngine
+    init(_ uid: String, _ key: FeedKey, engine: TVBoxEngine = TVBoxStore.engine) {
+        self.uid = uid
+        self.key = key
+        self.engine = engine
+    }
     deinit { job?.cancel() }
 
     func ensure() { if !running, unfinished || (page == 0 && cells.isEmpty) { start(1) } }
@@ -73,7 +78,7 @@ final class VodFeed: ObservableObject {
         loadingPage = target
         loading = true
         error = nil
-        let stream = TVBoxStore.engine.category(uid, key.tid, target, key.extend, force: force)
+        let stream = engine.category(uid, key.tid, target, key.extend, force: force)
         job = Task { [weak self] in
             do {
                 for try await s in stream { self?.show(s, target, mine) }
@@ -129,9 +134,13 @@ final class SitePane: ObservableObject {
     private var home: VodHome?
     private var feeds: [(key: FeedKey, feed: VodFeed)] = []
     private var job: Task<Void, Never>?
-    private var turn = 0
+    private(set) var turn = 0
 
-    init(_ uid: String) { self.uid = uid }
+    private let engine: TVBoxEngine
+    init(_ uid: String, engine: TVBoxEngine = TVBoxStore.engine) {
+        self.uid = uid
+        self.engine = engine
+    }
     deinit { job?.cancel() }
 
     /// 推荐 stays in place while its list may still arrive (categories come first).
@@ -151,7 +160,7 @@ final class SitePane: ObservableObject {
         let mine = turn
         loading = true
         error = nil
-        let stream = TVBoxStore.engine.home(uid, force: force)
+        let stream = engine.home(uid, force: force)
         job = Task { [weak self] in
             do {
                 for try await s in stream { self?.show(s, mine) }
@@ -212,7 +221,7 @@ final class SitePane: ObservableObject {
             return feeds[feeds.count - 1].feed
         }
         if feeds.count >= 24 { feeds.removeFirst() }
-        let f = VodFeed(uid, key)
+        let f = VodFeed(uid, key, engine: engine)
         feeds.append((key, f))
         return f
     }
@@ -463,7 +472,13 @@ final class TVBoxHubModel: ObservableObject {
     @Published private(set) var pickedSite: String?
     @Published var pickedLive: String?
     var pickedJarStamp: String?
-    let search = VodSearch()
+    private let engine: TVBoxEngine
+    let search: VodSearch
+
+    init(engine: TVBoxEngine = TVBoxStore.engine) {
+        self.engine = engine
+        search = VodSearch(engine: engine)
+    }
     private var sites: [(key: String, pane: SitePane)] = []
     private var lives: [(key: String, pane: LivePane)] = []
 
@@ -476,7 +491,7 @@ final class TVBoxHubModel: ObservableObject {
     func site(_ uid: String, _ stamp: String) -> SitePane {
         let key = stamp + "|" + uid
         if let hit = sites.first(where: { $0.key == key }) { return hit.pane }
-        let p = SitePane(uid)
+        let p = SitePane(uid, engine: engine)
         if sites.count >= 8 { sites.removeFirst() }
         sites.append((key, p))
         return p

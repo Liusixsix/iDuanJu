@@ -9,13 +9,13 @@ final class LocalJarHost: JarHost {
     static let shared = LocalJarHost(directory: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("tvbox/zero-v2", isDirectory: true))
 
-    private static var resources: URL? {
+    private static let resources: URL? = {
         guard let root = Bundle.main.resourceURL,
               ["lib/lib/modules", "JavaHost/host.jar", "JavaHost/apple-bindings.jar"].allSatisfy({
                   FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path)
               }) else { return nil }
         return root
-    }
+    }()
 
     static var isAvailable: Bool {
         #if STV_LOCAL_JAR
@@ -58,7 +58,11 @@ final class LocalJarHost: JarHost {
     let archive: JarArchive
     let directory: URL
     private let adapter: Invoke?
-    private let slots = DispatchSemaphore(value: 2)
+    // Queue before SpiderSession starts its timer. Keep a native bound as well
+    // for blocking proxy calls and native work that outlives a cancelled task.
+    private static let concurrency = 2
+    let operations = AsyncGate(LocalJarHost.concurrency)
+    private let slots = DispatchSemaphore(value: LocalJarHost.concurrency)
 
     init(directory: URL, invoke: Invoke? = nil) {
         self.directory = directory

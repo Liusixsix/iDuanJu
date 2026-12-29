@@ -218,10 +218,10 @@ struct TVBoxConfig: Equatable {
 
     private static let adult = TVBoxRegex("🔞|18\\+|18禁|成人|情色|\\bporn\\b", .caseInsensitive)
 
-    private static func timeout(_ v: Any?) -> Int {
+    private static func timeout(_ v: Any?, maximum: Int = 60_000) -> Int {
         let t = Int(J.int64(v))
         let ms = t <= 0 ? TVBoxSite.defaultTimeoutMs : t < 1000 ? t * 1000 : t
-        return min(max(ms, 3_000), 60_000)
+        return min(max(ms, 3_000), maximum)
     }
 
     private static func site(_ o: JSONObject) -> TVBoxSite? {
@@ -238,7 +238,7 @@ struct TVBoxConfig: Equatable {
         s.filterable = flag(o, "filterable")
         s.changeable = flag(o, "changeable")
         s.hide = J.int(o["hide"]) == 1
-        s.timeoutMs = timeout(o["timeout"])
+        s.timeoutMs = timeout(o["timeout"], maximum: s.kind == .jar ? 150_000 : 60_000)
         s.headers = headerMap(o["header"] ?? o["headers"])
         s.categories = strings(o["categories"])
         s.adult = J.bool(o["adult"]) || adult.test(name)

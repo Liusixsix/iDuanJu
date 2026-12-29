@@ -176,8 +176,8 @@ struct VodPages: View {
             } else {
                 KeptPages(current: current, limit: 4) { p in
                     switch p {
-                    case .home: VodHomePage(pane: pane, hub: hub, name: site.site.name)
-                    case .list(let key): VodFeedPage(feed: pane.feed(key), hub: hub)
+                    case .home: VodHomePage(pane: pane, hub: hub, name: site.site.name, isJar: site.site.kind == .jar)
+                    case .list(let key): VodFeedPage(feed: pane.feed(key), hub: hub, isJar: site.site.kind == .jar)
                     case .search: VodSearchPage(search: search, hub: hub)
                     }
                 }
@@ -188,21 +188,76 @@ struct VodPages: View {
     }
 }
 
+/// Kept pages remain mounted. This timer controls only the hint, never the request.
+private struct JarLoadingNotice: View {
+    @ObservedObject var hub: TVBoxHubModel
+    let title: String
+    let retry: () -> Void
+    @Environment(\.keptPageActive) private var active
+    @Environment(\.rootTabActive) private var tabActive
+    @State private var slow = false
+
+    var body: some View {
+        let visible = active && tabActive && hub.mode == .vod
+        HStack(spacing: 10) {
+            DSSpinner(size: 16)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).dsFont(14, .semibold, relativeTo: .subheadline).foregroundStyle(STVTheme.text)
+                if slow {
+                    Text("首次加载要转换 JAR，可能需要一分钟。重试会重新发起请求。")
+                        .dsFont(13, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+            if slow {
+                Button(action: retry) { MiniButtonLabel(title: "重试") }
+                    .buttonStyle(PressScale()).accessibilityIdentifier("tvbox.jar.retry")
+            }
+        }
+        .padding(.vertical, 8)
+        .task(id: visible) {
+            slow = false
+            guard visible else { return }
+            do { try await Task.sleep(nanoseconds: 4_000_000_000) } catch { return }
+            if !Task.isCancelled { slow = true }
+        }
+    }
+}
+
 private struct VodHomePage: View {
     @ObservedObject var pane: SitePane
     let hub: TVBoxHubModel
     let name: String
+    let isJar: Bool
 
     var body: some View {
+        if isJar && !pane.loading && pane.error == nil && pane.cells.isEmpty && pane.categories.isEmpty {
+            ScrollView {
+                TVBoxContinueRow().padding(.horizontal, 16).padding(.top, 8)
+                DSEmptyState("本站未返回分类或推荐", systemImage: "film.stack",
+                             message: "部分站点只支持搜索。可以直接搜索片名，也可以切换站点。", actionTitle: "重试") { pane.refresh() }
+            }
+            .refreshable { await pane.reload() }
+        } else {
+            grid
+        }
+    }
+
+    private var grid: some View {
         VodGrid(cells: pane.cells, loading: pane.loading && pane.cells.isEmpty, error: pane.error, empty: "这个站点没有推荐内容", hub: hub, retry: { pane.refresh() }) {
             VStack(alignment: .leading, spacing: 12) {
                 TVBoxContinueRow()
                 DSSectionHeader(title: "推荐", note: name, inset: 0) {
                     if pane.loading && !pane.cells.isEmpty { DSSpinner(size: 16) }
-                    else {
+                    else if !isJar || (!pane.loading && pane.error == nil) {
                         Button { pane.refresh() } label: { MoreLabel(title: "刷新", icon: "arrow.clockwise") }
                             .buttonStyle(PressScale()).accessibilityIdentifier("tvbox.refresh")
                     }
+                }
+                if isJar && pane.loading && pane.cells.isEmpty && pane.error == nil {
+                    JarLoadingNotice(hub: hub, title: "正在加载 JAR 站点首页") { pane.refresh() }
+                        .id(pane.turn)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -214,14 +269,20 @@ private struct VodHomePage: View {
 private struct VodFeedPage: View {
     @ObservedObject var feed: VodFeed
     let hub: TVBoxHubModel
+    let isJar: Bool
     @Environment(\.keptPageActive) private var active
 
     private struct Turn: Hashable { let feed: ObjectIdentifier; let active: Bool }
 
     var body: some View {
-        VodGrid(cells: feed.cells, loading: feed.loading, error: feed.error, empty: "这里还没有内容", hub: hub, more: { feed.more() }, retry: { feed.retry() }) { EmptyView() }
-            .refreshable { await feed.reload() }
-            .task(id: Turn(feed: ObjectIdentifier(feed), active: active)) { if active { feed.ensure() } else { feed.leave() } }
+        VodGrid(cells: feed.cells, loading: feed.loading, error: feed.error, empty: "这里还没有内容", hub: hub, more: { feed.more() }, retry: { feed.retry() }) {
+            if isJar && feed.loading && feed.cells.isEmpty && feed.error == nil {
+                JarLoadingNotice(hub: hub, title: "正在加载 JAR 站点分类") { feed.retry() }
+                    .id(feed.turn)
+            }
+        }
+        .refreshable { await feed.reload() }
+        .task(id: Turn(feed: ObjectIdentifier(feed), active: active)) { if active { feed.ensure() } else { feed.leave() } }
     }
 }
 

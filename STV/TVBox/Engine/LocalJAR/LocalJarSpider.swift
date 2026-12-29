@@ -1,5 +1,22 @@
 import Foundation
 
+/// Keep the host deadline and the outer watchdog in sync. A cold start may
+/// download the archive and translate DEX before a source can serve any data.
+enum LocalJarOperation {
+    case initialize, browse, request
+
+    static let downloadMs = 30_000
+
+    func seconds(_ site: TVBoxSite) -> Int {
+        let configured = (min(150_000, max(0, site.timeoutMs)) + 999) / 1000
+        return max(self == .request ? 60 : 90, configured)
+    }
+
+    func watchdogMs(_ site: TVBoxSite) -> Int {
+        seconds(site) * 1000 + 5_000 + (self == .initialize ? Self.downloadMs : 0)
+    }
+}
+
 /// One source on a serial SpiderSession thread. Only interrupt() runs concurrently.
 final class LocalJarSpider: Spider {
     private let host: LocalJarHost
@@ -30,7 +47,7 @@ final class LocalJarSpider: Spider {
 
     func start(ext: String) throws {
         try check()
-        let jar = try host.archive.resolve(source, http: http, tag: tag, timeoutMs: 30_000)
+        let jar = try host.archive.resolve(source, http: http, tag: tag, timeoutMs: LocalJarOperation.downloadMs)
         file = jar
         try check()
         let runtime = LocalJarAuthorization.digest(repo.id + ":" + jar.lastPathComponent)
@@ -40,7 +57,7 @@ final class LocalJarSpider: Spider {
         for dir in [runtimeDir, siteDir] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
         base = ["runtime": runtime, "runtimeCache": runtimeDir.path, "jar": jar.path, "session": session,
                 "cache": siteDir.path, "key": site.key, "api": site.api, "ext": ext]
-        _ = try call(["_warm": true], seconds: 45)
+        _ = try call(["_warm": true], seconds: LocalJarOperation.initialize.seconds(site))
     }
 
     private func check() throws {
@@ -57,7 +74,7 @@ final class LocalJarSpider: Spider {
         var input = base
         input["params"] = params
         input["request"] = id
-        input["deadline"] = seconds ?? min(60, max(1, site.timeoutMs / 1000))
+        input["deadline"] = seconds ?? LocalJarOperation.request.seconds(site)
         lock.lock()
         current = id
         lock.unlock()
@@ -65,18 +82,38 @@ final class LocalJarSpider: Spider {
         return try host.request(input, check: check)
     }
 
+    /// An inner plugin error or a missing list must not become a cached empty page.
+    /// A home may legitimately contain only categories. An empty list is also valid.
+    private func page(_ params: [String: Any], _ title: String, operation: LocalJarOperation = .browse,
+                      acceptsClasses: Bool = false) throws -> String {
+        let text = try call(params, seconds: operation.seconds(site))
+        let root = try VodMapper.root(text, title)
+        let entries = root.optJSONArray("list")
+        let classes = acceptsClasses ? root.optJSONArray("class") : nil
+        let hasData = entries?.isEmpty == false || classes?.isEmpty == false
+        let error = root.string("error").trimmed
+        let code = J.int(root["code"])
+        let failed = (!error.isEmpty && !["0", "false", "null"].contains(error)) || code >= 400 || code < 0
+        if !hasData, failed || (entries == nil && classes == nil) {
+            let reason = J.firstNonEmpty(failed ? error : "", root.string("msg"), root.string("message"))
+            let note = reason.isEmpty ? (acceptsClasses ? "没有返回分类或推荐列表" : "没有返回视频列表") : String(reason.prefix(160))
+            throw TVBoxError("「\(site.name)」\(title)\(note)")
+        }
+        return text
+    }
+
     func homeContent(filter: Bool) throws -> String {
         // JavaHost already merges homeVideoContent into the home response.
-        try call([:])
+        try page([:], "首页", acceptsClasses: true)
     }
 
     func categoryContent(tid: String, pg: String, filter: Bool, extend: [String: String]) throws -> String {
         let json = try JSONSerialization.data(withJSONObject: extend)
-        return try call(["t": tid, "pg": pg, "filters": String(decoding: json, as: UTF8.self)])
+        return try page(["t": tid, "pg": pg, "filters": String(decoding: json, as: UTF8.self)], "分类")
     }
 
     func searchContent(key: String, quick: Bool, pg: String) throws -> String {
-        try call(["wd": key, "pg": pg])
+        try page(["wd": key, "pg": pg], "搜索", operation: .request)
     }
 
     func detailContent(ids: [String]) throws -> String {

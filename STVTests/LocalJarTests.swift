@@ -76,6 +76,8 @@ final class LocalJarTests: XCTestCase {
         }
         let p = try requests.map { try XCTUnwrap($0["params"] as? [String: Any]) }
         guard p.count == 7 else { return XCTFail("Wrong number of JavaHost calls") }
+        let deadlines = try requests.prefix(6).map { try XCTUnwrap($0["deadline"] as? Int) }
+        XCTAssertEqual(deadlines, [90, 90, 90, 60, 60, 60], "warm, home, category, search, detail, play")
         XCTAssertEqual(p[0]["_warm"] as? Bool, true)
         XCTAssertTrue(p[1].isEmpty)
         XCTAssertEqual(p[2] as? [String: String], ["t": "2", "pg": "3", "filters": #"{"year":"2024"}"#])
@@ -83,6 +85,63 @@ final class LocalJarTests: XCTestCase {
         XCTAssertEqual(p[4]["ids"] as? String, "海")
         XCTAssertEqual(p[5] as? [String: String], ["detailID": "海", "flag": "线路", "play": "1"])
         XCTAssertEqual(p[6]["spiderAction"] as? String, "settings")
+    }
+
+    func testLongerSiteTimeoutReachesEachJavaHostRequest() throws {
+        var slow = site
+        slow.timeoutMs = 120_000
+        let custom = TVBoxConfig(spider: config.spider, sites: [slow])
+        let runtime = RepoRuntime(id, "offline", custom, trusted: true, allowPrivate: false)
+        LocalJarAuthorization.setAllowed(true, for: id, config: custom)
+        var deadlines: [Int] = []
+        let host = LocalJarHost(directory: directory) { raw in
+            let input = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+            deadlines.append(try XCTUnwrap(input["deadline"] as? Int))
+            let params = try XCTUnwrap(input["params"] as? [String: Any])
+            if params["_warm"] != nil { return #"{"result":"{}"}"# }
+            if params["play"] != nil { return #"{"result":{"url":"https://test.invalid/1.m3u8"}}"# }
+            return #"{"result":{"list":[{"vod_id":"1","vod_name":"示例"}]}}"#
+        }
+        let spider = try host.spider(site: slow, jar: custom.jarOf(slow), repo: runtime,
+                                     http: JarFixture.Stub { _ in JarFixture.jar() }, uid: "u", port: { 9978 })
+        try spider.start(ext: slow.ext)
+        _ = try spider.homeContent(filter: true)
+        _ = try spider.categoryContent(tid: "2", pg: "1", filter: true, extend: [:])
+        _ = try spider.searchContent(key: "示例", quick: false, pg: "1")
+        _ = try spider.detailContent(ids: ["1"])
+        _ = try spider.playerContent(flag: "线路", id: "1", vipFlags: [])
+        XCTAssertEqual(deadlines, Array(repeating: 120, count: 6))
+    }
+
+    func testMissingListsAndPluginErrorsAreNotEmptySearchResults() throws {
+        LocalJarAuthorization.setAllowed(true, for: id, config: config)
+        // The Java host can return a successful envelope containing an error from the spider.
+        var envelope = #"{"result":"{}"}"#
+        let host = LocalJarHost(directory: directory) { _ in envelope }
+        let spider = try make(host, JarFixture.Stub { _ in JarFixture.jar() })
+        try spider.start(ext: site.ext)
+        func home() throws -> String { try spider.homeContent(filter: true) }
+        func category() throws -> String { try spider.categoryContent(tid: "1", pg: "1", filter: true, extend: [:]) }
+        func search() throws -> String { try spider.searchContent(key: "示例", quick: false, pg: "1") }
+
+        for reply in [#"{"result":"{}"}"#, #"{"result":"{\"error\":\"站点不可用\"}"}"#,
+                      #"{"result":{"code":403,"msg":"请求失败"}}"#, #"{"result":{"list":"invalid"}}"#] {
+            envelope = reply
+            XCTAssertThrowsError(try home(), reply)
+            XCTAssertThrowsError(try category(), reply)
+            XCTAssertThrowsError(try search(), reply)
+        }
+        envelope = #"{"result":{"class":[{"type_id":"1","type_name":"示例分类"}]}}"#
+        XCTAssertTrue(try home().contains("示例分类"))
+        XCTAssertThrowsError(try category())
+        XCTAssertThrowsError(try search())
+        envelope = #"{"result":"{\"list\":[{\"vod_id\":\"1\",\"vod_name\":\"示例\"}]}"}"#
+        XCTAssertTrue(try home().contains("示例"))
+        XCTAssertTrue(try category().contains("示例"))
+        XCTAssertTrue(try search().contains("示例"))
+        envelope = #"{"result":"{\"list\":[]}"}"#
+        XCTAssertEqual(try category(), #"{"list":[]}"#)
+        XCTAssertEqual(try search(), #"{"list":[]}"#)
     }
 
     #if !targetEnvironment(simulator)

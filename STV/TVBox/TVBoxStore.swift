@@ -157,6 +157,8 @@ final class TVBoxStore: ObservableObject {
         var watches: [LegacyWatch] = []
     }
 
+    // Common detail pages read the catalog for the switch-source button. Starting
+    // a spider belongs to a requested operation, never to catalog restoration.
     private func boot() async {
         let s = (try? await Self.onDisk { Self.read() }) ?? Stored()
         state = s.state
@@ -169,8 +171,6 @@ final class TVBoxStore: ObservableObject {
         queue.forEach { $0.resume() }
         if !s.watches.isEmpty { importWatches(s.watches) }
         if !state.doh.isEmpty { applyDoh() }
-        // the site the user will most likely look at is warmed up off the main thread
-        if let r = activeRepo, let uid = state.lastSite[r.id] { Self.engine.preload(uid) }
         Self.disk.async { Self.engine.trimCaches() }
     }
 

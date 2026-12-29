@@ -1037,6 +1037,92 @@ final class TVBoxEngineTests: XCTestCase {
         XCTAssertEqual(calls.value, 0)
     }
 
+    @MainActor func testLocalJarCatalogAndFirstCategoryThroughEngine() async throws {
+        let id = UUID().uuidString
+        let c = try config(#"{"spider":"clan://localhost/offline.jar","sites":[{"key":"a","name":"离线站","type":3,"api":"csp_Offline","timeout":3}]}"#, "clan://localhost/cfg.json")
+        try JarFixture.jar().write(to: tmp.appendingPathComponent("local/offline.jar"))
+        let host = LocalJarHost(directory: tmp.appendingPathComponent("jar")) { raw in
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+            let params = try XCTUnwrap(payload["params"] as? [String: Any])
+            if params["_warm"] != nil { return #"{"result":"{}"}"# }
+            if params["t"] as? String == "1" {
+                // Longer than the configured three seconds. Simulates first DEX use.
+                Thread.sleep(forTimeInterval: 3.25)
+                return #"{"result":{"list":[{"vod_id":"v1","vod_name":"离线项目"}]}}"#
+            }
+            if params["t"] != nil { return #"{"result":{"error":"分类不可用"}}"# }
+            return #"{"result":{"class":[{"type_id":"1","type_name":"离线分类"}]}}"#
+        }
+        let local = makeEngine(jarHost: host)
+        defer {
+            local.shutdown()
+            LocalJarAuthorization.setAllowed(false, for: id, config: c)
+        }
+        LocalJarAuthorization.setAllowed(true, for: id, config: c)
+        local.setRepos([RepoRuntime(id, "离线", c, trusted: true, allowPrivate: false, local: true)], active: id)
+        let uid = TVBoxConfig.siteUid(id, "a")
+        let pane = SitePane(uid, engine: local)
+        await pane.reload()
+        XCTAssertNil(pane.error)
+        XCTAssertEqual(pane.categories.map(\.id), ["1"])
+        XCTAssertEqual(pane.category, "1")
+        let feed = pane.feed(FeedKey(tid: pane.category))
+        await feed.reload()
+        XCTAssertFalse(feed.loading)
+        XCTAssertNil(feed.error)
+        XCTAssertEqual(feed.cells.map(\.item.title), ["离线项目"])
+        let bad = pane.feed(FeedKey(tid: "2"))
+        await bad.reload()
+        XCTAssertTrue(bad.error?.contains("分类不可用") == true, bad.error ?? "")
+        XCTAssertTrue(TVBoxStub.seen.isEmpty)
+    }
+
+    @MainActor func testLocalJarHomePopulatesCardsAndSurvivesSwitchingSites() async throws {
+        let id = UUID().uuidString
+        let c = try config(#"{"spider":"clan://localhost/local.jar","sites":[{"key":"a","type":3,"api":"csp_Offline"},{"key":"b","type":3,"api":"csp_Slow"}]}"#, "clan://localhost/config.json")
+        try JarFixture.jar().write(to: tmp.appendingPathComponent("local/local.jar"))
+        let categories = (1...4).map { ["type_id": String($0), "type_name": "分类\($0)"] }
+        let items = (1...8).map { ["vod_id": String($0), "vod_name": "视频\($0)", "vod_pic": "fixture://3A6EA5/p",
+                                   "vod_content": "示例", "vod_remarks": "更新"] }
+        let result: [String: Any] = ["class": categories, "list": items, "filters": [String: Any]()]
+        let envelope = try JSONSerialization.data(withJSONObject: ["result": result])
+        let host = LocalJarHost(directory: tmp.appendingPathComponent("jar")) { raw in
+            let input = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+            if let params = input["params"] as? [String: Any], params["_warm"] != nil { return #"{"result":"{}"}"# }
+            if input["key"] as? String == "b" { return #"{"result":{"list":[]}}"# }
+            return String(decoding: envelope, as: UTF8.self)
+        }
+        let local = makeEngine(jarHost: host)
+        defer {
+            local.shutdown()
+            LocalJarAuthorization.setAllowed(false, for: id, config: c)
+        }
+        LocalJarAuthorization.setAllowed(true, for: id, config: c)
+        local.setRepos([RepoRuntime(id, "离线", c, trusted: true, allowPrivate: false, local: true)], active: id)
+        let hub = TVBoxHubModel(engine: local)
+        let uid = TVBoxConfig.siteUid(id, "a")
+        let first = hub.site(uid, "stamp")
+        await first.reload()
+        XCTAssertNil(first.error)
+        XCTAssertEqual(first.cells.count, 8)
+        XCTAssertEqual(first.categories.count, 4)
+        XCTAssertEqual(first.tabs.count, 5)
+        XCTAssertEqual(first.category, "")
+        let other = hub.site(TVBoxConfig.siteUid(id, "b"), "stamp")
+        await other.reload()
+        XCTAssertTrue(other.cells.isEmpty)
+        XCTAssertEqual(hub.site(uid, "stamp").cells.count, 8)
+        XCTAssertTrue(TVBoxStub.seen.isEmpty)
+    }
+
+    func testOnlyJarUsesExtendedWatchdog() throws {
+        let c = try config(#"{"sites":[{"key":"a","name":"慢站","type":3,"api":"csp_Offline","timeout":120},{"key":"b","name":"常规","type":1,"api":"https://example.com","timeout":120}]}"#)
+        XCTAssertEqual(c.sites.map(\.timeoutMs), [120_000, 60_000])
+        let site = try XCTUnwrap(c.sites.first)
+        XCTAssertGreaterThan(LocalJarOperation.initialize.watchdogMs(site), 120_000 + LocalJarOperation.downloadMs)
+        XCTAssertGreaterThan(LocalJarOperation.browse.watchdogMs(site), 120_000)
+    }
+
     func testPreloadSkipsTrustedJarUntilExplicitHomeRequest() async throws {
         let sites = try use(#"{"spider":"https://site.example/a.jar","sites":[{"key":"a","name":"甲","type":3,"api":"csp_A"}]}"#, trusted: true)
         let uid = try XCTUnwrap(sites["a"])
