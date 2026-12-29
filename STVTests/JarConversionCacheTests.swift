@@ -81,11 +81,95 @@ final class JarConversionCacheTests: XCTestCase {
         try Data([100, 101, 120, 10]).write(to: dex)
         let payload = try XCTUnwrap(plan())
         XCTAssertEqual(payload["command"] as? String, "convertAhead")
+        XCTAssertEqual(payload["batch"] as? Int, 1)
+        XCTAssertEqual(payload["from"] as? Int, 0)
+        XCTAssertEqual(payload["limit"] as? Int, 16)
         XCTAssertEqual(payload["spiders"] as? [String], ["Two", "One"])
         XCTAssertEqual(payload["conversionCache"] as? String, cache.directory.path)
         XCTAssertEqual(Set(payload.keys), ["command", "spiders", "jar", "conversionCache", "batch", "from", "limit"])
+        let longList = (0..<12).map { TVBoxSite(key: "\($0)", name: "\($0)", type: 3, api: "csp_S\($0)") }
+        var reordered = longList
+        reordered.insert(skipped, at: 9)
+        let nearby = cache.plan(jar: jar, api: "csp_S8", source: address,
+                                config: TVBoxConfig(spider: address, sites: reordered))
+        XCTAssertEqual(nearby?["spiders"] as? [String], ["S8", "S9", "S7", "S10", "S6", "S11"])
         try Data("changed".utf8).write(to: jar)
         XCTAssertNil(plan())
         XCTAssertEqual(http.requests.count, 1)
+    }
+
+    func testProgressUsesHostCursorAndStopsWhenDone() throws {
+        var progress = JarConversionCache.Progress()
+        // One of the five entries failed. next counts attempted classes too.
+        let raw = #"{"result":{"host":"host-v22","converted":1,"reused":3,"planned":7,"next":5,"remaining":2,"done":false,"stopped":""}}"#
+        let reply = try LocalJarHost.decode(raw)
+        XCTAssertEqual(progress.delay(after: reply, duration: 0.2), 2)
+        XCTAssertEqual(progress.next, 5)
+        XCTAssertEqual(progress.converted, 1)
+        let last = #"{"host":"host-v22","converted":0,"reused":2,"planned":7,"next":7,"remaining":0,"done":true,"stopped":""}"#
+        XCTAssertNil(progress.delay(after: last, duration: 0.1))
+        XCTAssertEqual(progress.next, 7)
+        XCTAssertTrue(progress.finished)
+    }
+
+    func testBusyBeforePlanningAndMidBatchBackOffWithoutLosingProgress() {
+        var progress = JarConversionCache.Progress()
+        let busy = #"{"host":"host-v22","converted":0,"reused":0,"next":0,"done":false,"stopped":"busy"}"#
+        let partial = #"{"host":"host-v22","converted":0,"reused":2,"planned":9,"next":2,"done":false,"stopped":"busy"}"#
+        XCTAssertEqual(progress.delay(after: busy, duration: 0.01), 4)
+        XCTAssertEqual(progress.delay(after: partial, duration: 0.01), 8)
+        XCTAssertEqual(progress.next, 2)
+        XCTAssertTrue(progress.begin("next"))
+        XCTAssertEqual(progress.next, 0)
+        XCTAssertEqual(progress.delay(after: busy, duration: 0.01), 16)
+        XCTAssertNil(progress.delay(after: busy, duration: 0.01))
+        XCTAssertTrue(progress.finished)
+    }
+
+    func testSlowClassStopsFurtherWorkAndSwitchingCannotResetBudget() {
+        let one = #"{"host":"host-v22","converted":1,"reused":0,"planned":12,"next":1,"done":false,"stopped":""}"#
+        var slow = JarConversionCache.Progress()
+        XCTAssertNil(slow.delay(after: one, duration: 4.1))
+        var fast = JarConversionCache.Progress()
+        XCTAssertFalse(slow.begin("next"))
+        for seed in 0..<3 {
+            XCTAssertTrue(fast.begin("api\(seed)"))
+            XCTAssertEqual(fast.delay(after: one, duration: 0.1), 2)
+            let two = #"{"host":"host-v22","converted":1,"reused":0,"planned":12,"next":2,"done":false,"stopped":""}"#
+            XCTAssertEqual(fast.delay(after: two, duration: 0.1), seed < 2 ? 2 : nil)
+        }
+        XCTAssertEqual(fast.converted, 6)
+        XCTAssertFalse(fast.begin("other"))
+        XCTAssertNil(fast.delay(after: one, duration: 0.1))
+    }
+
+    func testFullyCachedPlansCanMoveToAnotherNeighbourhoodWithinBudget() {
+        var progress = JarConversionCache.Progress()
+        let hit = #"{"host":"host-v22","converted":0,"reused":7,"planned":7,"next":7,"done":true,"stopped":""}"#
+        for seed in ["a", "b", "c"] {
+            XCTAssertTrue(progress.begin(seed))
+            XCTAssertEqual(progress.next, 0)
+            XCTAssertNil(progress.delay(after: hit, duration: 0.1))
+            XCTAssertFalse(progress.begin(seed))
+        }
+        XCTAssertFalse(progress.begin("d"))
+        XCTAssertEqual(progress.converted, 0)
+    }
+
+    func testMemoryPressureOrMalformedProgressTerminatesPlan() {
+        for reply in [
+            #"{"host":"host-v22","converted":0,"reused":1,"planned":9,"next":1,"done":false,"stopped":"memory"}"#,
+            #"{"host":"host-v22","converted":0,"reused":0,"planned":9,"next":0,"done":false,"stopped":""}"#,
+            #"{"host":"host-v22","converted":1,"reused":2,"planned":9,"next":2,"done":false,"stopped":""}"#,
+            #"{"host":"host-v22","converted":1,"reused":0,"planned":17,"next":1,"done":false,"stopped":""}"#,
+            #"{"host":"host-v22","converted":1,"reused":0,"planned":1,"next":1,"done":false,"stopped":""}"#,
+            #"{"host":"host-v22","converted":0,"reused":0,"planned":9,"next":-1,"done":false,"stopped":"busy"}"#,
+            "not JSON", "{}"
+        ] {
+            var progress = JarConversionCache.Progress()
+            XCTAssertNil(progress.delay(after: reply, duration: 0.01), reply)
+            XCTAssertTrue(progress.finished)
+            XCTAssertFalse(progress.begin("another"))
+        }
     }
 }

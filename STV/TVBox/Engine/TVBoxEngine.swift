@@ -19,6 +19,19 @@ final class RepoRuntime {
     let config: TVBoxConfig
     let trusted: Bool
     let allowPrivate: Bool
+    // Only the fingerprint of this immutable configuration can be shared.
+    // Each operation still checks the current grant and the pinned archive.
+    private let signatureLock = NSLock()
+    private var signature: String?
+    var jarSignature: String {
+        signatureLock.lock()
+        defer { signatureLock.unlock() }
+        if let signature { return signature }
+        let value = LocalJarAuthorization.fingerprint(config)
+        signature = value
+        return value
+    }
+
     /// User-chosen default parse.
     let parse: String
     /// Imported from a file or pasted, not downloaded.
@@ -354,6 +367,20 @@ final class TVBoxEngine {
         Task.detached(priority: .utility) { [self] in try? await session(ref).warm() }
     }
 
+    /// The visible, explicitly selected site can have fresh cards on disk but
+    /// no session yet. Prepare just that session. No home, details or play calls.
+    func prepareSelectedJar(_ uid: String) async {
+        guard let ref = site(uid), ref.site.kind == .jar, status(uid) == .idle,
+              let host = platform.jar as? LocalJarHost else { return }
+        try? await host.background.run { [self] in
+            try await host.operations.prepareIfIdle { [self] in
+                guard !Task.isCancelled, site(uid)?.repo === ref.repo, status(uid) == .idle else { return }
+                try LocalJarAuthorization.verify(ref.repo, source: ref.repo.config.jarOf(ref.site))
+                try await session(ref).warm()
+            }
+        }
+    }
+
     func status(_ uid: String) -> SpiderStatus {
         locked { () -> SpiderStatus in
             guard let r = sites[uid], let s = sessions[r.repo.id + "/" + uid], !s.dead else { return .idle }
@@ -423,13 +450,14 @@ final class TVBoxEngine {
             try await swr(uid, "home", force, usable: { (h: VodHome) in !h.categories.isEmpty || !h.items.isEmpty }, map: { text in
                 VodMapper.home(try VodMapper.root(text, "首页"), uid, ref.site.categories, fix)
             }, emit: show, load: {
-                let o = try VodMapper.root(try await call(ref, "首页", jar: .browse) { try $0.homeContent(filter: ref.site.filterable) }, "首页")
+                let text = try await call(ref, "首页", jar: .browse) { try $0.homeContent(filter: ref.site.filterable) }
+                // Local JavaHost already merged the rail. Let swr decode the
+                // response directly instead of parsing and re-encoding it here.
+                if ref.site.kind == .jar, platform.jar is LocalJarHost { return text }
+                let o = try VodMapper.root(text, "首页")
                 // the recommended rail is a second call for most spiders; its failure or delay never hides the categories
                 let cms = ref.site.kind == .cmsJson || ref.site.kind == .cmsXml
-                // Local JavaHost already requests homeVideoContent. Re-entering
-                // its queue for the no-op fallback delays categories-only homes.
-                let merged = ref.site.kind == .jar && platform.jar is LocalJarHost
-                if !merged && (cms || (o.optJSONArray("list") ?? []).isEmpty) {
+                if cms || (o.optJSONArray("list") ?? []).isEmpty {
                     var early = VodMapper.home(o, uid, ref.site.categories, fix)
                     if cms { early.items = [] } // without covers
                     if !shown, !early.categories.isEmpty { show(Snapshot(value: early, fresh: false)) }
@@ -445,6 +473,23 @@ final class TVBoxEngine {
         }
     }
 
+    private func categoryKey(_ tid: String, _ extend: [String: String]) -> String {
+        "cat|\(tid)|" + extend.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
+    }
+
+    /// Read the selected JAR's first page without entering the spider or its request queue.
+    func cachedJarCategory(_ uid: String, _ tid: String, _ extend: [String: String]) async -> VodPage? {
+        guard let ref = site(uid), ref.site.kind == .jar, platform.jar is LocalJarHost else { return nil }
+        let access = LocalJarAuthorization.Verifier(ref.repo, source: ref.repo.config.jarOf(ref.site))
+        guard (try? access.check()) != nil,
+              let hit = cache.get(uid, categoryKey(tid, extend)),
+              let root = try? VodMapper.root(hit.text, "分类") else { return nil }
+        let page = VodMapper.page(root, uid, 1, fixer(ref))
+        guard !page.items.isEmpty, !Task.isCancelled, site(uid)?.repo.sameAs(ref.repo) == true,
+              (try? access.check()) != nil else { return nil }
+        return page
+    }
+
     /// First pages come from the cache first; deeper pages are always fetched.
     func category(_ uid: String, _ tid: String, _ page: Int, _ extend: [String: String] = [:], force: Bool = false) -> AsyncThrowingStream<Snapshot<VodPage>, Error> {
         stream { [self] emit in
@@ -455,7 +500,7 @@ final class TVBoxEngine {
                 emit(Snapshot(value: VodMapper.page(try VodMapper.root(try await load(), "分类"), uid, page, fix), fresh: true))
                 return
             }
-            let key = "cat|\(tid)|" + extend.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
+            let key = categoryKey(tid, extend)
             try await swr(uid, key, force, usable: { (p: VodPage) in !p.items.isEmpty }, map: { VodMapper.page(try VodMapper.root($0, "分类"), uid, 1, fix) }, emit: emit, load: load)
         }
     }

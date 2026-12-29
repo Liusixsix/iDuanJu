@@ -41,6 +41,7 @@ final class VodFeed: ObservableObject {
     private var loadingPage = 0
     /// The first page was given up before it was up to date.
     private var unfinished = true
+    private var pendingHome: Task<Void, Never>?
     private let uid: String
     private let key: FeedKey
 
@@ -51,6 +52,15 @@ final class VodFeed: ObservableObject {
         self.engine = engine
     }
     deinit { job?.cancel() }
+
+    /// Display cards immediately. Keep page at zero so their appearance cannot start pagination.
+    func preview(_ cached: VodPage, until home: Task<Void, Never>) {
+        guard !running, page == 0 else { return }
+        var known = Set<String>()
+        cells = VodCell.unique(cached.items, &known)
+        unfinished = true
+        pendingHome = home
+    }
 
     func ensure() { if !running, unfinished || (page == 0 && cells.isEmpty) { start(1) } }
     /// Next page; a page that adds nothing ends the list, a failed one waits for 重试.
@@ -81,8 +91,13 @@ final class VodFeed: ObservableObject {
         loadingPage = target
         loading = true
         error = nil
-        let stream = engine.category(uid, key.tid, target, key.extend, force: force)
-        job = Task { [weak self] in
+        let barrier = pendingHome
+        job = Task { [weak self, engine, uid, key] in
+            // Do not create the eager stream until the same serial spider has finished home.
+            await barrier?.value
+            guard !Task.isCancelled, self?.turn == mine else { return }
+            self?.pendingHome = nil
+            let stream = engine.category(uid, key.tid, target, key.extend, force: force)
             do {
                 for try await s in stream { self?.show(s, target, mine) }
                 if !Task.isCancelled { self?.finish(nil, mine) }
@@ -136,6 +151,7 @@ final class SitePane: ObservableObject {
     @Published private var picks: [String: [String: String]] = [:]
     private let isJar: Bool
     private var home: VodHome?
+    private var previewKey: FeedKey?
     private var feeds: [(key: FeedKey, feed: VodFeed)] = []
     private var job: Task<Void, Never>?
     private(set) var turn = 0
@@ -160,9 +176,17 @@ final class SitePane: ObservableObject {
             turn += 1
             job = nil
             current.cancel()
+            // A partial first category must await the next home task if this pane is reopened.
+            if let key = previewKey, category == key.tid, picked(key.tid) == key.extend { category = "" }
+            previewKey = nil
             loading = home == nil
         }
         for item in feeds { item.feed.leave() }
+    }
+
+    func prepareForSelection() async {
+        guard isJar, !loading, error == nil, !cells.isEmpty || !categories.isEmpty else { return }
+        await engine.prepareSelectedJar(uid)
     }
 
     func ensure() { if job == nil || (home == nil && !loading) { load(force: false) } }
@@ -181,13 +205,13 @@ final class SitePane: ObservableObject {
         let stream = engine.home(uid, force: force)
         job = Task { [weak self] in
             do {
-                for try await s in stream { self?.show(s, mine) }
+                for try await s in stream { await self?.show(s, mine) }
                 if !Task.isCancelled { self?.finish(nil, mine) }
             } catch { if !Task.isCancelled { self?.finish(error, mine) } }
         }
     }
 
-    private func show(_ s: Snapshot<VodHome>, _ mine: Int) {
+    private func show(_ s: Snapshot<VodHome>, _ mine: Int) async {
         guard mine == turn else { return }
         if let e = s.error { error = e }
         var next = s.value
@@ -202,9 +226,17 @@ final class SitePane: ObservableObject {
             cells = VodCell.unique(next.items, &known)
             categories = next.categories
         }
-        // Wait for home to finish before starting another request on the same
-        // serial spider. Otherwise one site can occupy both native slots.
-        guard s.fresh else { return }
+        if !s.fresh {
+            guard isJar, cells.isEmpty, category.isEmpty, folders.isEmpty,
+                  let tid = categories.first?.id, let job else { return }
+            let key = FeedKey(tid: tid, extend: picked(tid))
+            guard let cached = await engine.cachedJarCategory(uid, tid, key.extend),
+                  turn == mine, category.isEmpty, folders.isEmpty, picked(tid) == key.extend else { return }
+            feed(key).preview(cached, until: job)
+            previewKey = key
+            category = tid
+            return
+        }
         let valid = category.isEmpty ? !cells.isEmpty : categories.contains { $0.id == category }
         if !valid { category = cells.isEmpty ? categories.first?.id ?? "" : "" }
     }
@@ -212,6 +244,10 @@ final class SitePane: ObservableObject {
     private func finish(_ e: Error?, _ mine: Int) {
         guard mine == turn else { return }
         if let e { error = tvboxErrorText(e) }
+        if let key = previewKey, category != key.tid || picked(key.tid) != key.extend || !folders.isEmpty {
+            feeds.first { $0.key == key }?.feed.leave()
+        }
+        previewKey = nil
         loading = false
     }
 

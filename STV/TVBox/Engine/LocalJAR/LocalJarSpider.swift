@@ -66,7 +66,15 @@ final class LocalJarSpider: Spider {
 
     func start(ext: String) throws {
         try check()
-        let jar = try host.archive.resolve(source, http: http, tag: tag, timeoutMs: LocalJarOperation.downloadMs)
+        let begin = ProcessInfo.processInfo.systemUptime
+        let jar: URL
+        do {
+            jar = try host.archive.resolve(source, http: http, tag: tag, timeoutMs: LocalJarOperation.downloadMs)
+            JarTiming.record(.archive, since: begin)
+        } catch {
+            JarTiming.record(.archive, since: begin, success: false)
+            throw error
+        }
         file = jar
         try check()
         let scope = JarQuarkVault.Scope(repoID: repo.id, jar: jar.deletingPathExtension().lastPathComponent)

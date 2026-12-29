@@ -74,6 +74,83 @@ final class TVBoxHubTests: XCTestCase {
         XCTAssertFalse(feed.loading, "a failed list waits for the user")
     }
 
+    func testCachedJarCategoryAppearsWhileHomeIsStalledAndLeavesOneSlotFree() async throws {
+        struct NoAccounts: JarQuarkVault.Storage {
+            func read(_ scope: JarQuarkVault.Scope) -> Data? { nil }
+            func write(_ data: Data, to scope: JarQuarkVault.Scope) { XCTFail("Unexpected login") }
+            func remove(_ scope: JarQuarkVault.Scope) {}
+            func jars(_ service: String) -> [String] { [] }
+        }
+        let id = UUID().uuidString, uid = TVBoxConfig.siteUid(id, "a")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        let cacheDir = root.appendingPathComponent("cache")
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: id))
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            prefs.removePersistentDomain(forName: id)
+        }
+        let raw = #"{"spider":"clan://localhost/local.jar","sites":[{"key":"a","type":3,"api":"csp_Offline","filterable":1}]}"#
+        guard case .config(let config) = try TVBoxConfig.parse(raw, "clan://localhost/c.json") else { return XCTFail() }
+        let home = #"{"class":[{"type_id":"1","type_name":"分类"}],"filters":{"1":[{"key":"year","init":"2024","value":[{"n":"2024","v":"2024"}]}]}}"#
+        let old = TVBoxCache(cacheDir)
+        old.put(uid, "home", home)
+        old.put(uid, "cat|1|year=2024", #"{"list":[{"vod_id":"a","vod_name":"缓存"}]}"#)
+        // Reopen the cache with two stale files, as after relaunch.
+        for file in try FileManager.default.contentsOfDirectory(at: cacheDir.appendingPathComponent(uid), includingPropertiesForKeys: nil) {
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: file.path)
+        }
+        try JarFixture.jar().write(to: root.appendingPathComponent("local.jar"))
+        let release = DispatchSemaphore(value: 0)
+        let started = expectation(description: "Home entered the offline adapter")
+        let vault = JarQuarkVault(storage: NoAccounts(), defaults: prefs)
+        let host = LocalJarHost(directory: root.appendingPathComponent("runtime"), vault: vault) { raw in
+            let input = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+            if input["command"] as? String == "cancel" { release.signal(); return #"{"result":{}}"# }
+            let params = try XCTUnwrap(input["params"] as? [String: Any])
+            if params["_warm"] != nil { return #"{"result":{}}"# }
+            if params["t"] != nil { return #"{"result":{"list":[{"vod_id":"b","vod_name":"刷新"}]}}"# }
+            started.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+            return #"{"result":\#(home)}"#
+        }
+        let net = TVBoxNet(root)
+        let engine = TVBoxEngine(net, platform: {
+            TVBoxPlatform(js: nil, python: nil, jar: host, sniffer: WebSniffer(ownPort: { 9978 }),
+                          jsAsset: { _ in nil }, makeHost: { key, http, port in
+                ScriptHost(siteKey: key, http: http, storage: FileScriptStorage(dir: root), proxyPort: port)
+            })
+        }, cache: TVBoxCache(cacheDir), scripts: root, epgDir: root, startProxy: { _ in 9978 })
+        defer {
+            release.signal()
+            engine.shutdown()
+            net.close()
+            LocalJarAuthorization.setAllowed(false, for: id, config: config)
+        }
+        engine.setRepos([RepoRuntime(id, "离线", config, trusted: true, allowPrivate: false, local: true)], active: id)
+        let denied = await engine.cachedJarCategory(uid, "1", ["year": "2024"])
+        XCTAssertNil(denied)
+        LocalJarAuthorization.setAllowed(true, for: id, config: config)
+        let miss = await engine.cachedJarCategory(uid, "1", ["year": "2023"])
+        XCTAssertNil(miss)
+        let hub = TVBoxHubModel(engine: engine)
+        let pane = hub.site(uid, "stamp")
+        hub.activateSite(pane)
+        await fulfillment(of: [started], timeout: 3)
+        for _ in 0..<100 where pane.category.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(pane.category, "1")
+        let feed = pane.feed(FeedKey(tid: "1", extend: pane.picked("1")))
+        XCTAssertEqual(feed.cells.map(\.item.title), ["缓存"])
+        feed.ensure()
+        feed.more()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        try await host.operations.run(interactive: true) {}
+        XCTAssertTrue(pane.loading, "The second native slot was free before home completed")
+        release.signal()
+        for _ in 0..<200 where feed.loading { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertNil(feed.error)
+        XCTAssertEqual(feed.cells.map(\.item.title), ["刷新"])
+    }
+
     func testSearchScopesAndClears() {
         let s = VodSearch()
         s.scope(true, query: "", current: "a", searchable: [])

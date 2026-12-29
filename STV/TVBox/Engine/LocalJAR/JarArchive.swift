@@ -9,6 +9,9 @@ final class JarArchive {
     private let condition = NSCondition()
     private var loading = Set<String>()
     private var jobs: [Job] = []
+    // Only ZIP validation is reusable. This never grants access to a source or
+    // substitutes for reading a new import through its own scoped transport.
+    private var validatedImports: [String] = [] // protected by condition
     private static let maxBytes = NetRequest.defaultMaxBytes
     private static let freshness: TimeInterval = 30 * 60
 
@@ -72,16 +75,21 @@ final class JarArchive {
 
         let expected = try fingerprint(ref, job)
         let local = TVBoxUrl.isLocal(ref.url)
-        let index = try cacheIndex(ref.url, expected, http)
-        if !local, let hit = cached(index, expected) {
+        let index = local ? nil : try cacheIndex(ref.url, expected, http)
+        if let index, let hit = cached(index, expected) {
             _ = try remaining(job)
             return hit
         }
         let bytes = try fetch(ref.url, limit: Self.maxBytes, job)
         if !expected.isEmpty && Self.md5(bytes) != expected { throw TVBoxError("JAR 的 MD5 与配置不符，请更新配置") }
-        try Self.validate(bytes) { _ = try self.remaining(job) }
         let hash = Self.digest(bytes)
         let file = directory.appendingPathComponent(hash + ".jar")
+        _ = try remaining(job)
+        if local, try matchesValidatedImport(hash, file, bytes, job) {
+            _ = try remaining(job)
+            return file
+        }
+        try Self.validate(bytes) { _ = try self.remaining(job) }
         _ = try remaining(job)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -89,8 +97,42 @@ final class JarArchive {
         } catch { throw TVBoxIOError("JAR 缓存写入失败，请检查剩余空间") }
         _ = try remaining(job)
         // Publish the index only after the immutable, validated archive is available.
-        if !local { try? Data(hash.utf8).write(to: index, options: .atomic) }
+        if let index {
+            try? Data(hash.utf8).write(to: index, options: .atomic)
+        } else {
+            condition.lock()
+            validatedImports.removeAll { $0 == hash }
+            validatedImports.append(hash)
+            if validatedImports.count > 16 { validatedImports.removeFirst() }
+            condition.unlock()
+        }
         return file
+    }
+
+    /// A trusted digest alone says nothing about the current cache file. Compare
+    /// it in bounded chunks before skipping inflation, CRC checks and replacement.
+    private func matchesValidatedImport(_ hash: String, _ file: URL, _ bytes: Data, _ job: Job) throws -> Bool {
+        condition.lock()
+        let known = validatedImports.contains(hash)
+        condition.unlock()
+        guard known else { return false }
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var original = stat()
+        guard fstat(fd, &original) == 0, original.st_mode & S_IFMT == S_IFREG,
+              original.st_size == bytes.count else { return false }
+        var offset = bytes.startIndex
+        while offset < bytes.endIndex {
+            _ = try remaining(job)
+            guard let part = try? handle.read(upToCount: min(256 * 1024, bytes.endIndex - offset)),
+                  !part.isEmpty, bytes[offset..<(offset + part.count)] == part else { return false }
+            offset += part.count
+        }
+        var current = stat()
+        return lstat(file.path, &current) == 0 && current.st_dev == original.st_dev &&
+            current.st_ino == original.st_ino && current.st_size == original.st_size
     }
 
     private static func checkAddress(_ address: String, _ http: TVBoxHttp) throws {

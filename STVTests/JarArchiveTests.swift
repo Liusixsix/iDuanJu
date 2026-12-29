@@ -47,6 +47,8 @@ final class JarArchiveTests: XCTestCase {
         _ = try archive.resolve(address + ";md5;" + check, http: http, tag: tag, timeoutMs: 2000)
         XCTAssertEqual(http.requests.map(\.url), [check, address])
         XCTAssertEqual(http.requests.first?.maxBytes, 4096)
+        _ = try archive.resolve(address + ";md5;" + check, http: http, tag: tag, timeoutMs: 2000)
+        XCTAssertEqual(http.requests.map(\.url), [check, address, check], "The remote fingerprint must still be fetched on a cache hit")
         for wrong in ["bad", String(repeating: "0", count: 32)] {
             XCTAssertThrowsError(try archive.resolve(address + ";md5;" + wrong, http: http, tag: tag, timeoutMs: 2000)) {
                 XCTAssertTrue($0.localizedDescription.contains("MD5"))
@@ -70,6 +72,66 @@ final class JarArchiveTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: first), JarFixture.jar())
         XCTAssertEqual(try Data(contentsOf: second), JarFixture.jar("b.class"))
         XCTAssertThrowsError(try archive.resolve("file:///missing.jar", http: scope, tag: tag, timeoutMs: 2000))
+    }
+
+    func testIdenticalImportAvoidsRewriteButRepairsSameSizeCacheDamage() throws {
+        let source = "clan://localhost/tv.jar"
+        let bytes = JarFixture.jar(payload: [0xca, 0xfe, 0xba, 0xbe] + Array(repeating: 0, count: 300_000))
+        let http = JarFixture.Stub { _ in bytes }
+        let archive = JarArchive(directory: cache)
+        let file = try archive.resolve(source, http: http, tag: tag, timeoutMs: 2000)
+        let marker = Date(timeIntervalSince1970: 1_600_000_000)
+        try FileManager.default.setAttributes([.modificationDate: marker], ofItemAtPath: file.path)
+        let second = try archive.resolve(source, http: http, tag: NSObject(), timeoutMs: 2000)
+        XCTAssertEqual(second, file)
+        XCTAssertEqual(http.requests.map(\.url), [source, source], "Each source must read its own import")
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date, marker)
+
+        // Change a byte past the first comparison chunk and restore the timestamp.
+        var damaged = bytes
+        damaged[280_000] ^= 1
+        try damaged.write(to: file)
+        try FileManager.default.setAttributes([.modificationDate: marker], ofItemAtPath: file.path)
+        _ = try archive.resolve(source, http: http, tag: tag, timeoutMs: 2000)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        try FileManager.default.removeItem(at: file)
+        _ = try archive.resolve(source, http: http, tag: tag, timeoutMs: 2000)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+    }
+
+    func testExistingImportCacheCannotProveZipWasValidated() throws {
+        let source = "clan://localhost/tv.jar"
+        let archive = JarArchive(directory: cache)
+        let invalid = "not an archive"
+        let file = cache.appendingPathComponent(LocalJarAuthorization.digest(invalid) + ".jar")
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try Data(invalid.utf8).write(to: file)
+        let http = JarFixture.Stub { _ in Data(invalid.utf8) }
+        for _ in 0..<2 {
+            XCTAssertThrowsError(try archive.resolve(source, http: http, tag: tag, timeoutMs: 2000)) {
+                XCTAssertTrue($0.localizedDescription.contains("格式无效"))
+            }
+        }
+    }
+
+    func testRepeatedImportStillChecksFingerprintAndCancellation() throws {
+        let source = "clan://localhost/tv.jar"
+        let check = "https://jar.example/Md5.txt"
+        let archive = JarArchive(directory: cache)
+        let bytes = JarFixture.jar()
+        var expected = Bytes.hex(Bytes.md5(Array(bytes)))
+        let http = JarFixture.Stub { $0.url == check ? Data(expected.utf8) : bytes }
+        _ = try archive.resolve(source + ";md5;" + check, http: http, tag: tag, timeoutMs: 2000)
+        expected = String(repeating: "0", count: 32)
+        XCTAssertThrowsError(try archive.resolve(source + ";md5;" + check, http: http, tag: tag, timeoutMs: 2000)) {
+            XCTAssertTrue($0.localizedDescription.contains("MD5"))
+        }
+        XCTAssertEqual(http.requests.map(\.url), [check, source, check, source])
+        let owner = NSObject()
+        let cancelled = JarFixture.Stub { _ in archive.cancel(tag: owner); return bytes }
+        XCTAssertThrowsError(try archive.resolve(source, http: cancelled, tag: owner, timeoutMs: 2000)) {
+            XCTAssertTrue($0 is CancellationError)
+        }
     }
 
     func testRejectedSourcesAndBadArchivesAreNeverCached() {

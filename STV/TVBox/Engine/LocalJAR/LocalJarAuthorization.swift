@@ -12,7 +12,7 @@ enum LocalJarAuthorization {
 
     private static var grants: [String: [String: String]] = [:] // protected by lock
 
-    private static func fingerprint(_ config: TVBoxConfig) -> String {
+    static func fingerprint(_ config: TVBoxConfig) -> String {
         func canonical(_ raw: String) -> String {
             guard let obj = try? JSONSerialization.jsonObject(with: Data(raw.utf8)),
                   let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else { return raw }
@@ -40,14 +40,15 @@ enum LocalJarAuthorization {
     }
 
     static func setAllowed(_ allowed: Bool, for repoID: String, config: TVBoxConfig) {
+        let grant = allowed ? ["config": fingerprint(config)] : nil
         lock.lock()
-        grants[repoID] = allowed ? ["config": fingerprint(config)] : nil
+        grants[repoID] = grant
         lock.unlock()
         JarQuarkSession.invalidate(repoID)
     }
 
     /// A RepoRuntime holds a value snapshot. Compute its potentially large
-    /// configuration signature once per spider, never cache authorization itself.
+    /// configuration signature once per snapshot, never cache authorization itself.
     struct Verifier {
         fileprivate let repo: RepoRuntime
         fileprivate let signature: String
@@ -55,7 +56,7 @@ enum LocalJarAuthorization {
 
         init(_ repo: RepoRuntime, source: String) {
             self.repo = repo
-            signature = fingerprint(repo.config)
+            signature = repo.jarSignature
             urlKey = digest(SpiderRef.parse(source).url)
         }
 

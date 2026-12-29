@@ -159,6 +159,16 @@ struct VodPages: View {
     let block: SiteBlock?
     let onTrust: () -> Void
 
+    @Environment(\.keptPageActive) private var active
+    @Environment(\.rootTabActive) private var tabActive
+    @Environment(\.scenePhase) private var phase
+    private var prepare: ObjectIdentifier? {
+        guard site.site.kind == .jar, block == nil, hub.pickedSite == pane.uid,
+              active, tabActive, phase == .active, hub.mode == .vod, !search.active,
+              !pane.loading, pane.error == nil else { return nil }
+        return ObjectIdentifier(pane)
+    }
+
     private enum Page: Hashable { case home, list(FeedKey), search }
     private struct Start: Hashable { let pane: ObjectIdentifier; let open: Bool }
 
@@ -187,6 +197,13 @@ struct VodPages: View {
         .task(id: Start(pane: ObjectIdentifier(pane), open: block == nil)) {
             guard !Task.isCancelled else { return }
             hub.activateSite(block == nil ? pane : nil)
+        }
+        .task(id: prepare) {
+            // Skip sites the user flicks past. SwiftUI cancels this task on
+            // selection/visibility changes. Keep ordinary history loads passive.
+            guard prepare != nil else { return }
+            do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+            await pane.prepareForSelection()
         }
     }
 }

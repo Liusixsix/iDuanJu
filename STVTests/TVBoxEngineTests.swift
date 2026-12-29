@@ -582,6 +582,25 @@ final class TVBoxEngineTests: XCTestCase {
         XCTAssertEqual(TVBoxState.fromJSON(o), s)
     }
 
+    func testListEvictionLeavesJarRuntimeAndConvertedClassesAlone() throws {
+        let dir = tmp.appendingPathComponent("mixed-cache")
+        let cache = TVBoxCache(dir, maxBytes: 10)
+        let jar = dir.appendingPathComponent("zero-v2/runtimes/shared/converted")
+        try FileManager.default.createDirectory(at: jar, withIntermediateDirectories: true)
+        let code = jar.appendingPathComponent("reusable.class")
+        let bytes = Data(repeating: 42, count: 40)
+        try bytes.write(to: code)
+        cache.put("owner", "home", "cached")
+        cache.trim()
+        XCTAssertEqual(TVBoxCache(dir).get("owner", "home")?.text, "cached")
+        cache.put("owner", "home", String(repeating: "x", count: 11))
+        cache.trim()
+        XCTAssertNil(TVBoxCache(dir).get("owner", "home"))
+        cache.clear("zero-v2")
+        cache.clear("")
+        XCTAssertEqual(try Data(contentsOf: code), bytes)
+    }
+
     func testCacheKeepsTextsAndIsBounded() throws {
         let dir = tmp.appendingPathComponent("c2")
         let c = TVBoxCache(dir, maxBytes: 10)
@@ -1035,6 +1054,53 @@ final class TVBoxEngineTests: XCTestCase {
         XCTAssertTrue(message.contains("允许本机运行 JAR"), message)
         XCTAssertTrue(TVBoxStub.seen.isEmpty, "History must not fetch the archive")
         XCTAssertEqual(calls.value, 0)
+    }
+
+    @MainActor func testSelectedCachedJarWarmsOnlyOnceBeforeDetail() async throws {
+        let id = UUID().uuidString
+        let c = try config(#"{"spider":"clan://localhost/offline.jar","sites":[{"key":"a","name":"离线站","type":3,"api":"csp_Offline"}]}"#, "clan://localhost/cfg.json")
+        let uid = TVBoxConfig.siteUid(id, "a")
+        try JarFixture.jar().write(to: tmp.appendingPathComponent("local/offline.jar"))
+        TVBoxCache(tmp.appendingPathComponent("cache")).put(uid, "home", #"{"list":[{"vod_id":"1","vod_name":"测试"}]}"#)
+        let starts = Counter(), details = Counter()
+        let host = LocalJarHost(directory: tmp.appendingPathComponent("jar")) { raw in
+            let input = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+            guard let params = input["params"] as? [String: Any] else { return #"{"result":{}}"# }
+            if params["_warm"] != nil {
+                starts.add()
+                return #"{"result":{}}"#
+            }
+            XCTAssertEqual(params["ids"] as? String, "1")
+            details.add()
+            return #"{"result":{"list":[{"vod_id":"1","vod_name":"测试","vod_play_from":"线路","vod_play_url":"正片$abc"}]}}"#
+        }
+        let local = makeEngine(jarHost: host)
+        defer {
+            local.shutdown()
+            LocalJarAuthorization.setAllowed(false, for: id, config: c)
+        }
+        local.setRepos([RepoRuntime(id, "离线", c, trusted: true, allowPrivate: false, local: true)], active: id)
+        await local.prepareSelectedJar(uid)
+        XCTAssertEqual(local.status(uid), .idle)
+        LocalJarAuthorization.setAllowed(true, for: id, config: c)
+        local.preload(uid)
+        let pane = SitePane(uid, engine: local)
+        pane.ensure()
+        for _ in 0..<100 where pane.loading { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(pane.cells.count, 1)
+        XCTAssertEqual(starts.value, 0)
+        try await host.operations.run(interactive: true) {
+            await local.prepareSelectedJar(uid)
+        }
+        XCTAssertEqual(starts.value, 0)
+        await pane.prepareForSelection()
+        await pane.prepareForSelection()
+        XCTAssertEqual(local.status(uid), .ready)
+        XCTAssertEqual(starts.value, 1)
+        XCTAssertEqual(details.value, 0)
+        _ = try await local.detail(uid, "1")
+        XCTAssertEqual(details.value, 1)
+        XCTAssertEqual(starts.value, 1)
     }
 
     @MainActor func testLocalJarCatalogAndFirstCategoryThroughEngine() async throws {

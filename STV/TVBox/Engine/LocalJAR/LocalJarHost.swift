@@ -7,7 +7,7 @@ import TVAppleRuntime
 final class LocalJarHost: JarHost {
     typealias Invoke = (String) throws -> String
     static let shared = LocalJarHost(directory: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("tvbox/zero-v2", isDirectory: true))
+        .appendingPathComponent("tvbox/" + TVBoxCache.jarDirectory, isDirectory: true))
 
     private static let resources: URL? = {
         guard let root = Bundle.main.resourceURL,
@@ -56,6 +56,22 @@ final class LocalJarHost: JarHost {
     }
 
     let vault: JarQuarkVault
+    /// JavaHost checks inFlight and active streams between conversions. Do not
+    /// let low-priority class conversion take either foreground request slot,
+    /// and never allow this path to start Java or run a spider.
+    static func convertAhead(_ input: [String: Any]) throws -> String {
+        #if STV_LOCAL_JAR
+        guard input["command"] as? String == "convertAhead",
+              TVAppleRuntimeIsStarted(), !TVAppleRuntimeHasFailed() else { throw CancellationError() }
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: input), as: UTF8.self)
+        let reply = try native(json)
+        if input["action"] as? String == "release" { return "" }
+        return try decode(reply)
+        #else
+        throw CancellationError()
+        #endif
+    }
+
     let archive: JarArchive
     let directory: URL
     private let adapter: Invoke?

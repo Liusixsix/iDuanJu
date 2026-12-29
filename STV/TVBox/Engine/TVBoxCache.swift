@@ -22,7 +22,15 @@ final class TVBoxCache {
 
     init(_ dir: URL, maxBytes: Int = 48 << 20) { self.dir = dir; self.maxBytes = maxBytes }
 
-    private func folder(_ owner: String) -> URL { dir.appendingPathComponent(String(owner.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }.prefix(40)), isDirectory: true) }
+    // The legacy list root also contains the JavaHost runtime. It has its
+    // own lifecycle and must never count towards the list eviction budget.
+    static let jarDirectory = "zero-v2"
+
+    private func folder(_ owner: String) -> URL {
+        var name = String(owner.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }.prefix(40))
+        if name.isEmpty || name.lowercased() == Self.jarDirectory { name = Bytes.hex(Bytes.md5(owner)) }
+        return dir.appendingPathComponent(name, isDirectory: true)
+    }
     private func file(_ owner: String, _ key: String) -> URL { folder(owner).appendingPathComponent(Bytes.hex(Bytes.md5(key))) }
 
     /// `lock` is held.
@@ -79,10 +87,15 @@ final class TVBoxCache {
         guard let walk = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: keys) else { return }
         var files: [(url: URL, size: Int, at: Date)] = []
         for case let u as URL in walk {
+            if walk.level == 1 && u.lastPathComponent.lowercased() == Self.jarDirectory {
+                walk.skipDescendants()
+                continue
+            }
             guard let v = try? u.resourceValues(forKeys: Set(keys)), v.isRegularFile == true else { continue }
             files.append((u, v.fileSize ?? 0, v.contentModificationDate ?? .distantPast))
         }
         var total = files.reduce(0) { $0 + $1.size }
+        guard total > maxBytes else { return }
         for f in files.sorted(by: { $0.at < $1.at }) {
             if total <= maxBytes { return }
             total -= f.size

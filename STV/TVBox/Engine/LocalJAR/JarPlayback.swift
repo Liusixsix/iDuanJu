@@ -4,7 +4,7 @@ import OSLog
 /// Deliberately exclude site names, IDs, the login payload, media URLs and errors.
 enum JarTiming {
     private static let log = Logger(subsystem: "com.local.STV.tvbox", category: "LocalJAR")
-    enum Stage: String { case initialize, home, category, details, playback, address, stream, requestSlot, login, accountReady, detailCache }
+    enum Stage: String { case archive, initialize, home, category, details, playback, address, stream, requestSlot, login, accountReady, detailCache }
 
     static func record(_ stage: Stage, since start: TimeInterval, success: Bool = true) {
         let ms = Int(max(0, ProcessInfo.processInfo.systemUptime - start) * 1_000)

@@ -9,13 +9,21 @@ actor JarRequestGate {
         let ready: CheckedContinuation<Void, Error>
     }
 
+    private let capacity: Int
     private var free: Int
     private var queue = [Waiter]()
     private let waitMs: Int
 
     init(_ capacity: Int, waitMs: Int = 8_000) {
+        self.capacity = capacity
         free = capacity
         self.waitMs = waitMs
+    }
+
+    /// A speculative warm-up must never queue behind work or take the last slot.
+    func prepareIfIdle(_ operation: @escaping () async throws -> Void) async throws {
+        guard free == capacity, free > 1 else { return }
+        try await run(interactive: false, operation)
     }
 
     func run<T>(interactive: Bool, _ operation: @escaping () async throws -> T) async throws -> T {
