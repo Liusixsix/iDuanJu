@@ -151,7 +151,10 @@ final class PluginUITests: XCTestCase {
         XCTAssertTrue(text("山海之间").waitForExistence(timeout: 15), "fixture items from ?ac=detail")
         shot("09-cms-home")
         tap(text("山海之间"))
-        XCTAssertTrue(text("第2集").waitForExistence(timeout: 15) || text("共2集").waitForExistence(timeout: 5))
+        let secondEpisode = app.buttons["第 2 集"].firstMatch
+        XCTAssertTrue(secondEpisode.waitForExistence(timeout: 15))
+        XCTAssertTrue(secondEpisode.isHittable)
+        XCTAssertTrue(text("共 2 集").exists)
         shot("10-cms-detail")
     }
 }
