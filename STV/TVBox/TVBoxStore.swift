@@ -501,8 +501,17 @@ final class TVBoxStore: ObservableObject {
         update { $0.doh = name }
         applyDoh()
     }
-    func setLastSite(_ repoId: String, _ uid: String) { update { $0.lastSite[repoId] = uid } }
-    func setLastLive(_ repoId: String, _ uid: String) { update { $0.lastLive[repoId] = uid } }
+
+    // Queue explicit picks on the disk writer before the new source starts loading.
+    func setLastSite(_ repoId: String, _ uid: String) {
+        update { $0.lastSite[repoId] = uid }
+        flush()
+    }
+
+    func setLastLive(_ repoId: String, _ uid: String) {
+        update { $0.lastLive[repoId] = uid }
+        flush()
+    }
 
     var favoriteChannels: [String] { state.favorites }
     func isFavoriteChannel(_ name: String) -> Bool { state.favorites.contains(name) }

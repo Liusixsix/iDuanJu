@@ -25,6 +25,29 @@ extension PluginUITests {
         tap(el("cms.save"))
     }
 
+    func testTVBoxRestoresSelectedSiteBeforeJarAccess() {
+        launch(["STV_TAB": "1", "STV_TVBOX_FIXTURE": "1"])
+        XCTAssertTrue(el("tvbox.card").waitForExistence(timeout: 25))
+        // Relaunch with the persisted subscription, without re-seeding the fixture.
+        app.launchEnvironment["STV_TVBOX_FIXTURE"] = nil
+        app.launchEnvironment["STV_PLUGINS_RESET"] = nil
+        for (key, name) in [("jar", "JAR 站点"), ("clip", "示例短片（横图）")] {
+            tap(el("tvbox.source"))
+            tap(el("tvbox.site.\(key)"))
+            XCTAssertEqual(el("tvbox.source").label, "当前站点 \(name)")
+            app.terminate()
+            app.launch()
+            let source = el("tvbox.source")
+            XCTAssertTrue(source.waitForExistence(timeout: 15))
+            XCTAssertEqual(source.label, "当前站点 \(name)")
+            if key == "jar" {
+                XCTAssertTrue(el("tvbox.state").waitForExistence(timeout: 5))
+            } else {
+                XCTAssertTrue(el("tvbox.card").waitForExistence(timeout: 15))
+            }
+        }
+    }
+
     func testTVBoxOfflineModes() {
         launch(["STV_TAB": "1", "STV_TVBOX_FIXTURE": "1"])
         XCTAssertTrue(el("tvbox.card").waitForExistence(timeout: 25))

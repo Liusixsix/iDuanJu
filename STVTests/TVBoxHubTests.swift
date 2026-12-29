@@ -20,6 +20,42 @@ final class TVBoxHubTests: XCTestCase {
         try await super.tearDown()
     }
 
+    func testSourceChoicesSurviveRelaunchPerSubscriptionWithoutGrantingAccess() throws {
+        let config = TVBoxConfig(sites: [
+            TVBoxSite(key: "jar", name: "脚本", type: 3, api: "csp_Demo"),
+            TVBoxSite(key: "cms", name: "采集", type: 1, api: "https://cms.example/api")
+        ], lives: [TVBoxLive(name: "频道", url: "https://live.example/list.m3u"), TVBoxLive(name: "脚本", api: "csp_Live")])
+        let a = TVBoxRepo(RepoRecord(id: "a", name: "A", url: "", trust: .trusted), config)
+        let b = TVBoxRepo(RepoRecord(id: "b", name: "B", url: "", trust: .trusted), config)
+        var state = TVBoxState()
+        state.lastSite = [a.id: a.sites[0].uid, b.id: b.sites[1].uid]
+        state.lastLive = [a.id: a.lives[1].uid]
+        let restored = TVBoxState.fromJSON(try XCTUnwrap(LenientJson.objectOrNull(state.toJSON().toString())))
+        XCTAssertEqual(a.preferredSite(in: a.sites, state: restored), a.sites[0])
+        XCTAssertNotNil(a.block(.jar))
+        XCTAssertEqual(a.preferredLive(in: a.lives, state: restored), a.lives[1])
+        XCTAssertEqual(b.preferredSite(in: b.sites, state: restored), b.sites[1])
+        XCTAssertEqual(b.preferredLive(in: b.lives, state: restored), b.lives[0])
+        XCTAssertEqual(a.preferredSite(in: [a.sites[1]], state: restored), a.sites[1])
+        XCTAssertEqual(a.preferredLive(in: [a.lives[0]], state: restored), a.lives[0])
+        XCTAssertNil(a.preferredSite(in: [], state: restored))
+        XCTAssertEqual(a.preferredSite(in: a.sites, state: TVBoxState()), a.sites[1])
+    }
+
+    func testMigratedChoiceUsesOnlyVisibleAliases() {
+        let config = TVBoxConfig(sites: [
+            TVBoxSite(key: "a", name: "默认", type: 1, api: "https://a.example/api"),
+            TVBoxSite(key: "b", name: "新名称", type: 1, api: "https://b.example/api")
+        ])
+        let repo = TVBoxRepo(RepoRecord(id: "m", name: "旧订阅", url: ""), config)
+        var state = TVBoxState()
+        state.lastSite[repo.id] = "legacy"
+        XCTAssertEqual(repo.preferredSite(in: repo.sites, state: state), repo.sites[0])
+        state.aliases["legacy"] = repo.sites[1].uid
+        XCTAssertEqual(repo.preferredSite(in: repo.sites, state: state), repo.sites[1])
+        XCTAssertEqual(repo.preferredSite(in: [repo.sites[0]], state: state), repo.sites[0])
+    }
+
     func testCardsNeverShareAnIdentity() {
         var seen = Set<String>()
         let cells = VodCell.unique([item("1", "a"), item("1", "a"), item("1", "b"), item("2", "a")], &seen)

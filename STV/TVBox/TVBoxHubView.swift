@@ -24,22 +24,12 @@ struct TVBoxHubView: View {
             let repo = store.activeRepo
             let sites = repo.map { store.visibleSites($0, adult: adult) } ?? []
             let lives = repo.map { store.visibleLives($0) } ?? []
-            let lastSite = repo.flatMap { store.state.lastSite[$0.id] }, lastLive = repo.flatMap { store.state.lastLive[$0.id] }
-            // Once granted, restore the selected JAR behind the manual-load button.
-            // Do not silently leave the user on a fallback JS site after granting.
-            let previous = sites.first { $0.uid == lastSite }
-            var site = previous.flatMap { s in
-                s.uid == hub.pickedSite || repo?.block(s.site.kind) == nil ? s : nil
-            }
-            if site == nil { site = sites.first { $0.site.kind != .jar && repo?.block($0.site.kind) == nil } }
-            if site == nil { site = previous ?? sites.first }
+            let site = repo?.preferredSite(in: sites, state: store.state)
             self.repo = repo
             self.sites = sites
             self.lives = lives
             self.site = site
-            live = lives.first { $0.uid == lastLive && ($0.live.kind != .jar || $0.uid == hub.pickedLive) }
-                ?? lives.first { $0.live.kind != .jar && $0.live.kind.flatMap { repo?.block($0) } == nil }
-                ?? lives.first
+            live = repo?.preferredLive(in: lives, state: store.state)
             stamp = TVBoxStore.stamp(repo)
             if let site, let reason = repo?.block(site.site.kind) {
                 block = reason
@@ -238,7 +228,6 @@ struct TVBoxHubView: View {
                 Router.push(.tvboxConfig)
             }) { uid in
                 picking = false
-                hub.pickedLive = uid
                 store.setLastLive(repo.id, uid)
             }
         }

@@ -5,6 +5,27 @@ import Foundation
 
 enum HubMode: String, CaseIterable { case vod = "点播", live = "直播" }
 
+extension TVBoxRepo {
+    // Restore a visible choice even if access has expired. The hub checks permission
+    // and explicit JAR activation separately, before loading the selected pane.
+    @MainActor func preferredSite(in visible: [TVBoxSiteRef], state: TVBoxState) -> TVBoxSiteRef? {
+        if let uid = state.lastSite[id] {
+            if let saved = visible.first(where: { $0.uid == uid }) { return saved }
+            // A migrated subscription may have received new site keys on its first refresh.
+            if let alias = state.aliases[uid], !sites.contains(where: { $0.uid == uid }),
+               let saved = visible.first(where: { $0.uid == alias }) { return saved }
+        }
+        return visible.first { $0.site.kind != .jar && block($0.site.kind) == nil } ?? visible.first
+    }
+
+    @MainActor func preferredLive(in visible: [TVBoxLiveRef], state: TVBoxState) -> TVBoxLiveRef? {
+        let uid = state.lastLive[id]
+        return visible.first { $0.uid == uid }
+            ?? visible.first { $0.live.kind != .jar && $0.live.kind.flatMap { block($0) } == nil }
+            ?? visible.first
+    }
+}
+
 /// Card with an identity computed once: long lists are diffed on every update.
 struct VodCell: Identifiable, Equatable {
     let id: String
@@ -527,7 +548,6 @@ final class TVBoxHubModel: ObservableObject {
     @Published private(set) var acting = false
     // A saved station is a preference, never a request to launch native code.
     @Published private(set) var pickedSite: String?
-    @Published var pickedLive: String?
     var pickedJarStamp: String?
     private let engine: TVBoxEngine
     let search: VodSearch
