@@ -201,3 +201,74 @@ final class TVBoxHubTests: XCTestCase {
         XCTAssertEqual(s.clears, before + 1)
     }
 }
+
+extension TVBoxHubTests {
+    func testExplicitJarGrantPicksCurrentSiteAndSurvivesGrantStampChange() async throws {
+        let store = TVBoxStore.shared
+        await store.ready()
+        let original = store.activeRepo?.id
+        let text = #"{"spider":"https://test.invalid/test.jar","sites":[{"key":"demo","name":"测试","type":3,"api":"csp_Demo"}]}"#
+        guard case .imported(let repo) = try await store.importLocal(Data(text.utf8), fileName: UUID().uuidString + ".json") else {
+            return XCTFail("Expected a local fixture")
+        }
+        defer {
+            store.remove(repo.id)
+            if let original { store.select(original) }
+        }
+        store.setTrust(repo.id, .trusted)
+        let shown = try XCTUnwrap(store.activeRepo)
+        let target = try XCTUnwrap(shown.sites.first)
+        let hub = TVBoxHubModel()
+        XCTAssertEqual(hub.jarTarget(target), target)
+        XCTAssertNil(hub.pickedSite)
+        // Simulators have no VM. Supply just the verified process-local grant.
+        hub.authorizeAndPick(target, shown: shown, current: shown, selected: target) {
+            LocalJarAuthorization.setAllowed(true, for: shown.id, config: shown.config)
+            return TVBoxRepo(shown.record, shown.config)
+        }
+        let granted = TVBoxRepo(shown.record, shown.config)
+        XCTAssertTrue(granted.jarAllowed)
+        hub.configChanged(to: TVBoxStore.stamp(granted))
+        XCTAssertEqual(hub.pickedSite, target.uid)
+        XCTAssertEqual(hub.pickedJarStamp, TVBoxStore.stamp(granted))
+        XCTAssertEqual(store.state.lastSite[shown.id], target.uid)
+        hub.configChanged(to: TVBoxStore.stamp(shown))
+        XCTAssertNil(hub.pickedJarStamp)
+        hub.configChanged(to: TVBoxStore.stamp(granted))
+        XCTAssertNil(hub.pickedJarStamp, "Permission alone must not reactivate an old selection")
+    }
+
+    func testJarPromptRejectsChangedSiteConfigModeAndFailedGrant() {
+        let config = TVBoxConfig(spider: "https://test.invalid/test.jar", sites: [
+            TVBoxSite(key: "a", name: "A", type: 3, api: "csp_A"),
+            TVBoxSite(key: "b", name: "B", type: 3, api: "csp_B"),
+            TVBoxSite(key: "cms", name: "C", type: 1, api: "https://test.invalid/cms")
+        ])
+        let repo = TVBoxRepo(RepoRecord(id: UUID().uuidString, name: "测试", url: "", trust: .trusted), config)
+        let target = repo.sites[0], hub = TVBoxHubModel()
+        XCTAssertNil(hub.jarTarget(repo.sites[2]))
+        func stale(_ current: TVBoxRepo?, _ selected: TVBoxSiteRef?) {
+            hub.authorizeAndPick(target, shown: repo, current: current, selected: selected) {
+                XCTFail("Grant should not be attempted"); return nil
+            }
+        }
+        stale(nil, target)
+        stale(repo, nil)
+        stale(repo, repo.sites[1])
+        var refreshed = config
+        refreshed.spider = "https://test.invalid/different.jar"
+        stale(TVBoxRepo(repo.record, refreshed), target)
+        var disabled = repo.record
+        disabled.disabled.insert(target.uid)
+        stale(repo.with(disabled), target)
+        hub.mode = .live
+        stale(repo, target)
+        hub.mode = .vod
+        hub.search.submit("test", current: target.uid, searchable: [])
+        stale(repo, target)
+        hub.search.clear()
+        hub.authorizeAndPick(target, shown: repo, current: repo, selected: target) { repo }
+        XCTAssertNil(hub.pickedSite)
+        XCTAssertNil(hub.pickedJarStamp)
+    }
+}

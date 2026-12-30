@@ -260,7 +260,7 @@ struct TVBoxConfigView: View {
         if repo.hasJar {
             TVBoxJarSection(repo: repo, authorizing: $authorizing).padding(.top, 24)
         }
-        QuarkAccountSection(repoID: repo.id, hasJar: repo.hasJar).id("quark.\(repo.id)")
+        DriveAccountSection(repoID: repo.id, hasJar: repo.hasJar).id("drives.\(repo.id)")
         tabs(repo).padding(.top, 24).id("tabs")
         if tab == .sites { sites(repo) } else { lives(repo) }
     }
@@ -392,11 +392,11 @@ struct TVBoxConfigView: View {
 }
 
 /// Saved logins remain manageable even before this launch's JAR permission is granted.
-private struct QuarkAccountSection: View {
+private struct DriveAccountSection: View {
     let repoID: String
     let hasJar: Bool
     @ObservedObject private var accounts = JarQuarkAccounts.shared
-    @State private var pending: String?
+    @State private var pending: JarQuarkVault.Entry?
     @State private var removing: String?
     @State private var failed = false
     @State private var unavailable = false
@@ -418,43 +418,44 @@ private struct QuarkAccountSection: View {
     @ViewBuilder private var content: some View {
         let target = pending
         if hasJar || !entries.isEmpty {
-            DSSection("夸克登录", footer: "在详情或播放中扫码后，完整的夸克登录凭证会存入本机钥匙串。仅同一订阅中使用同一份 JAR 的站点可复用。JAR 运行授权仅本次有效，重启应用后需重新授权。", separatorInset: 58) {
+            DSSection("网盘登录", footer: "详情或播放时扫码，插件返回完整凭证后会分网盘存入本机钥匙串。同一订阅中使用相同 JAR 的站点可共用登录。重启后需重新授权 JAR 运行。", separatorInset: 58) {
                 if unavailable {
                     DSRow("暂时无法读取登录状态", icon: "exclamationmark.circle")
                 } else if entries.isEmpty {
                     DSRow("本机未保存登录凭证", icon: "person.crop.circle")
                 }
                 ForEach(entries) { entry in
-                    DSRow(title: entry.expired ? "需重新扫码" : "登录凭证已保存", icon: "person.crop.circle", subtitle: "JAR · \(entry.id.prefix(8))") {
+                    DSRow(title: entry.drive.title, icon: "person.crop.circle",
+                          subtitle: "\(entry.expired ? "需重新扫码" : "已保存") · JAR \(entry.jar.prefix(8))") {
                         if removing == entry.id {
                             DSSpinner(size: 16)
                         } else {
-                            Button { pending = entry.id } label: {
+                            Button { pending = entry } label: {
                                 MiniButtonLabel(title: "退出登录", tint: DSTone.danger, ground: DSTone.dangerSoft)
                             }
                             .buttonStyle(PressScale())
                             .disabled(removing != nil)
-                            .accessibilityLabel("退出 JAR \(entry.id.prefix(8)) 的夸克登录")
+                            .accessibilityLabel("退出 JAR \(entry.jar.prefix(8)) 的\(entry.drive.title)登录")
                         }
                     }
                 }
                 if failed { DSRow("退出失败，请稍后重试", icon: "exclamationmark.circle") }
             }
             .padding(.top, 24)
-            .dsDialog("退出夸克登录？", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
-                      message: "将删除本订阅中 JAR \((target ?? "").prefix(8)) 的夸克凭证并重置这份 JAR 的站点会话。其插件设置可能需要重新配置。其他 JAR 保存的凭证会保留。") {
+            .dsDialog("退出\(target?.drive.title ?? "网盘")登录？", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+                      message: "将删除本订阅中 JAR \((target?.jar ?? "").prefix(8)) 的\(target?.drive.title ?? "网盘")凭证，重置这份 JAR 的站点会话。插件设置可能需要重新配置，其他网盘及其他 JAR 的凭证会保留。") {
                 [.cancel(), .destructive("退出登录") { if let target { logout(target) } }]
             }
         }
     }
 
-    private func logout(_ jar: String) {
+    private func logout(_ entry: JarQuarkVault.Entry) {
         guard removing == nil else { return }
-        removing = jar
+        removing = entry.id
         failed = false
         Task {
             defer { removing = nil }
-            do { try await accounts.logout(repoID: repoID, jar: jar) }
+            do { try await accounts.logout(repoID: repoID, entry: entry) }
             catch { failed = true }
         }
     }

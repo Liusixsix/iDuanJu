@@ -199,3 +199,46 @@ final class JarDetailRequestsTests: XCTestCase {
         XCTAssertEqual(expired.title, "expired")
     }
 }
+
+extension JarDetailRequestsTests {
+    func testRecentDetailSurvivesOneOffSelectionsWithoutExtendingExpiry() async throws {
+        var now: TimeInterval = 0
+        let group = JarDetailRequests(revision: { 0 }, now: { now })
+        for index in 0..<8 {
+            _ = try await group.load(site: "a", video: String(index)) { sampleDetail(String(index)) }
+        }
+        now = 20
+        _ = try await group.load(site: "a", video: "0") { XCTFail("Missed before eviction"); return sampleDetail("miss") }
+        _ = try await group.load(site: "a", video: "8") { sampleDetail("8") }
+        let hot = try await group.load(site: "a", video: "0") { XCTFail("Repeated an active detail"); return sampleDetail("miss") }
+        XCTAssertEqual(hot.title, "0")
+        let cold = try await group.load(site: "a", video: "1") { sampleDetail("reloaded") }
+        XCTAssertEqual(cold.title, "reloaded")
+        now = 45
+        let expired = try await group.load(site: "a", video: "0") { sampleDetail("expired") }
+        XCTAssertEqual(expired.title, "expired")
+    }
+
+    func testJarMediaPreservesOriginalEpisodeBytesForSimpleAndEscapedIDs() throws {
+        let ids = ["opaque", "a+b%2F=1&raw=%2b", "第1集/🎬e\u{301}", "a\"b\\c", "A\tB\nC\rD\u{00}E\u{1f}F",
+                   "https://example.invalid/夸克?name=旅程&sig=t%2Bs+&x=1&x=2", "{\"id\":\"01\"}"]
+        let flags = ["夸父原1", "网盘\"A\"\\线路"]
+        let line = ids.enumerated().map { "第\($0.offset + 1)集$\($0.element)" }.joined(separator: "#")
+        let item = JSONObject().put("vod_name", "离线样例").put("vod_play_from", flags.joined(separator: "$$$"))
+            .put("vod_play_url", [line, line].joined(separator: "$$$"))
+        let site = TVBoxSite(key: "a", name: "站点", type: 3, api: "csp_Demo")
+        let detail = try VodMapper.detail(JSONObject().put("list", [item]), "site", "film", site) { $0 }
+        XCTAssertEqual(detail.lines.count, flags.count)
+        for list in detail.lines {
+            let index = try XCTUnwrap(Int(list.id))
+            XCTAssertEqual(list.name, flags[index])
+            XCTAssertEqual(list.episodes.count, ids.count)
+            for (i, pair) in zip(list.episodes, ids).enumerated() {
+                let expected = JSONObject().put("f", list.name).put("id", pair.1).toString()
+                let actual = try XCTUnwrap(pair.0.media)
+                XCTAssertEqual(Array(actual.utf8), Array(expected.utf8))
+                XCTAssertEqual(pair.0.vid, "film#\(index)#\(i)")
+            }
+        }
+    }
+}

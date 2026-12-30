@@ -1,5 +1,16 @@
 import SwiftUI
 
+/// A short first page can put the footer and all prefetch rows on screen at once.
+/// Keep a button for a page too short to scroll. Other feeds keep their eager paging.
+enum VodPaging: Equatable {
+    case eager
+    case jar(hasMore: Bool)
+
+    func shouldPrefetch(scrolled: Bool) -> Bool {
+        self == .eager || (self == .jar(hasMore: true) && scrolled)
+    }
+}
+
 /// Poster wall; landscape sites get 16:9 cards. Header, cells and footer are all lazy; only new cells are built on an append.
 struct VodGrid<Header: View>: View {
     let cells: [VodCell]
@@ -10,6 +21,7 @@ struct VodGrid<Header: View>: View {
     /// Site names printed on the posters of an aggregated search.
     var sites: [String: String] = [:]
     let hub: TVBoxHubModel
+    var paging: VodPaging = .eager
     var more: () -> Void = {}
     var retry: (() -> Void)? = nil
     @ViewBuilder let header: Header
@@ -22,28 +34,43 @@ struct VodGrid<Header: View>: View {
         var cells = Set<String>()
         var tail = Set<String>()
         var footer = false
+        var scrolled = false
         var active = true
         var nearEnd: Bool { footer || !cells.isDisjoint(with: tail) }
     }
 
+    private func prefetch() {
+        if screen.active, screen.nearEnd, paging.shouldPrefetch(scrolled: screen.scrolled) { more() }
+    }
+
     var body: some View {
+        if case .jar = paging {
+            grid.compatOnScrolled(threshold: 16) { scrolled in
+                screen.scrolled = scrolled
+                if scrolled { prefetch() }
+            }
+        } else { grid }
+    }
+
+    private var grid: some View {
         let landscape = cells.first?.item.landscape ?? false
         let cols = landscape ? layout.wideGridItems(spacing: 10) : layout.posterGridItems(spacing: 10)
-        // Three rows early, so the next page is usually there before the end of the list is.
-        let tail = Set(cells.suffix(cols.count * 3).map(\.id))
+        // A JAR request can hold the same serial spider as a detail tap.
+        let tail = Set(cells.suffix(cols.count * (paging == .eager ? 3 : 1)).map(\.id))
         let _ = (screen.tail = tail, screen.active = active)
-        ScrollView {
-            LazyVGrid(columns: cols, spacing: 16) {
+        return ScrollView {
+            let content = LazyVGrid(columns: cols, spacing: 16) {
                 Section {
                     ForEach(cells) { c in
                         VodCellView(item: c.item, landscape: landscape, site: sites[c.item.uid] ?? "", hub: hub)
-                            .onAppear { screen.cells.insert(c.id); if screen.tail.contains(c.id) { more() } }
+                            .onAppear { screen.cells.insert(c.id); if screen.tail.contains(c.id) { prefetch() } }
                             .onDisappear { screen.cells.remove(c.id) }
                     }
                     if loading && cells.isEmpty { skeleton(cols.count * 3, landscape) }
                 } header: { header } footer: { footer }
             }
             .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 24)
+            if case .jar = paging { content.compatScrollContent() } else { content }
         }
         .scrollIndicators(.hidden)
         .scrollDismissesKeyboard(.immediately)
@@ -51,7 +78,7 @@ struct VodGrid<Header: View>: View {
         .compatDefaultScrollAnchor(DebugScroll.anchor == .top ? nil : DebugScroll.anchor)
         #endif
         // The end may have come into view while something else (a refresh behind the cached page) was loading.
-        .compatOnChange(of: [loading ? 1 : 0, cells.count, active ? 1 : 0]) { if screen.active && screen.nearEnd { more() } }
+        .compatOnChange(of: [loading ? 1 : 0, cells.count, active ? 1 : 0]) { prefetch() }
     }
 
     private var footer: some View {
@@ -70,12 +97,15 @@ struct VodGrid<Header: View>: View {
                 if !cells.isEmpty { DSSpinner().padding(.vertical, 12) }
             } else if cells.isEmpty {
                 DSEmptyState(empty, systemImage: "rectangle.stack")
+            } else if paging == .jar(hasMore: true) {
+                Button(action: more) { MiniButtonLabel(title: "加载更多") }
+                    .buttonStyle(PressScale()).padding(.vertical, 8)
             } else {
                 Color.clear.frame(height: 1)
             }
         }
         .frame(maxWidth: .infinity)
-        .onAppear { screen.footer = true; more() }
+        .onAppear { screen.footer = true; prefetch() }
         .onDisappear { screen.footer = false }
     }
 

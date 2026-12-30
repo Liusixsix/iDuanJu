@@ -67,6 +67,15 @@ struct Snapshot<T> {
     let value: T
     let fresh: Bool
     var error: String? = nil
+    var awaitingRecommendations = false
+}
+
+extension VodHome {
+    func initialFilters(_ tid: String) -> [String: String] {
+        var out: [String: String] = [:]
+        for f in filters[tid] ?? [] where !f.initial.isEmpty { out[f.key] = f.initial }
+        return out
+    }
 }
 
 struct SiteRef {
@@ -143,7 +152,15 @@ final class TVBoxEngine {
     private var liveRefreshes = Set<String>()
     /// Channels in the order they were last listed for a page or the player.
     private var listed: [String: [ChannelKey]] = [:]
-    private var homes: [String: VodHome] = [:]
+    private var homes: [String: (value: VodHome, revision: UInt64?)] = [:]
+    // One tiny hint per site in the existing bounded cache. No source, filters or login data.
+    private struct EmptyRail: Codable {
+        static let key = "jar-empty-rail-v1"
+        let identity: String
+        let checked: Date
+        let streak: Int
+        var skips = 0
+    }
 
     init(_ net: TVBoxNet, platform: @escaping () -> TVBoxPlatform, cache: TVBoxCache, scripts: URL, epgDir: URL,
          startProxy: @escaping (@escaping ([String: String]) -> ProxyReply) -> Int = TVBoxRuntime.startProxy) {
@@ -229,7 +246,13 @@ final class TVBoxEngine {
     func live(_ uid: String) -> LiveRef? { locked { lives[uid] ?? aliases[uid].flatMap { lives[$0] } } }
     func repo(_ id: String) -> RepoRuntime? { locked { repos[id] } }
     /// Categories of the last home seen in this session.
-    func knownHome(_ uid: String) -> VodHome? { locked { homes[uid] } }
+    func knownHome(_ uid: String) -> VodHome? {
+        guard let home = locked({ homes[uid] }) else { return nil }
+        if let revision = home.revision {
+            guard let ref = site(uid), JarQuarkSession.revision(for: ref.repo.id) == revision else { return nil }
+        }
+        return home.value
+    }
 
     func http(_ repo: RepoRuntime) -> TVBoxNet.Scope {
         locked {
@@ -424,49 +447,234 @@ final class TVBoxEngine {
         }
     }
 
-    private func swr<T>(_ owner: String, _ key: String, _ force: Bool, usable: (T) -> Bool, map: (String) throws -> T, emit: (Snapshot<T>) -> Void, load: () async throws -> String) async throws {
+    private func swr<T>(_ owner: String, _ key: String, _ force: Bool, usable: (T) -> Bool, map: (String) throws -> T,
+                        emit: (Snapshot<T>) -> Void, check: () throws -> Void = {},
+                        refresh: (T, TimeInterval) async throws -> Bool = { _, _ in true }, load: () async throws -> String?) async throws {
         var old: T?
         if let hit = cache.get(owner, key), let v = try? map(hit.text), usable(v) {
+            try check()
             let fresh = !force && hit.ageMs < Self.freshMs
+            let preview = ProcessInfo.processInfo.systemUptime
             emit(Snapshot(value: v, fresh: fresh))
             if fresh { return }
+            if !force {
+                let proceed = try await refresh(v, preview)
+                try check()
+                guard proceed else { return } // Leave the disk age untouched.
+            }
             old = v
         }
         do {
-            let text = try await load()
+            // A split response can finish with its preview without caching an incomplete refresh.
+            guard let text = try await load() else { return }
             let value = try map(text)
+            try check()
             if usable(value) { cache.put(owner, key, text) } else if let old {
                 // an empty answer does not replace what works
                 emit(Snapshot(value: old, fresh: true, error: "站点没有返回内容"))
                 return
             }
+            try check()
             emit(Snapshot(value: value, fresh: true))
         } catch {
             try Task.checkCancellation()
+            try check()
             guard let old, !(error is CancellationError) else { throw error }
             emit(Snapshot(value: old, fresh: true, error: SpiderErrors.text(error)))
         }
     }
 
+    private func allowJarRefresh(_ ref: SiteRef, cards: [VodItem], since preview: TimeInterval) async throws -> Bool {
+        guard ref.site.kind == .jar, !cards.isEmpty, let host = platform.jar as? LocalJarHost else { return true }
+        // No request slot, timer or JNI operation is held during this grace period.
+        try await Task.sleep(nanoseconds: 450_000_000)
+        return await host.operations.allowsRefresh(ref.uid, since: preview)
+    }
+
+    private struct JarBrowse {
+        let verifier: LocalJarAuthorization.Verifier
+        let revision: UInt64
+        let prefix: String
+    }
+
+    private func jarBrowse(_ ref: SiteRef) throws -> JarBrowse? {
+        guard ref.site.kind == .jar, let host = platform.jar as? LocalJarHost else { return nil }
+        let verifier = LocalJarAuthorization.Verifier(ref.repo, source: ref.repo.config.jarOf(ref.site))
+        let stamp = JarQuarkSession.browseStamp(ref.repo.id)
+        try verifier.check()
+        // Legacy adapters can reuse pre-split pages until the first account change.
+        let scoped = host.splitHome || !stamp.generation.isEmpty
+        let prefix = scoped ? "jar|" + LocalJarAuthorization.digest(ref.repo.jarSignature + stamp.generation) + "|" : ""
+        return JarBrowse(verifier: verifier, revision: stamp.revision, prefix: prefix)
+    }
+
+    private func checkBrowse(_ browse: JarBrowse?, _ ref: SiteRef, _ uid: String) throws {
+        guard let browse else { return }
+        try Task.checkCancellation()
+        try browse.verifier.check()
+        guard let current = site(uid), current.uid == ref.uid, current.repo.sameAs(ref.repo),
+              JarQuarkSession.revision(for: ref.repo.id) == browse.revision else { throw CancellationError() }
+    }
+
     /// Cached home first, then the refreshed one; without a cached one the categories come ahead of the recommended rail.
-    func home(_ uid: String, force: Bool = false) -> AsyncThrowingStream<Snapshot<VodHome>, Error> {
+    /// Only the TVBox pane can select a category. Other consumers explicitly request recommendations.
+    func home(_ uid: String, force: Bool = false, allowFirstCategory: Bool = false, showsPreview: Bool = false) -> AsyncThrowingStream<Snapshot<VodHome>, Error> {
         stream { [self] emit in
             let ref = try need(uid)
             let fix = fixer(ref)
+            let local = ref.site.kind == .jar ? platform.jar as? LocalJarHost : nil
+            let browse = try jarBrowse(ref)
+            let prefix = browse?.prefix ?? ""
+            func check() throws { try self.checkBrowse(browse, ref, uid) }
+            try check()
             var shown = false
             func show(_ s: Snapshot<VodHome>) {
                 shown = true
-                locked { homes[uid] = s.value }
+                if !s.awaitingRecommendations { locked { homes[uid] = (s.value, browse?.revision) } }
                 emit(s)
             }
-            try await swr(uid, "home", force, usable: { (h: VodHome) in !h.categories.isEmpty || !h.items.isEmpty }, map: { text in
+            try await swr(uid, prefix + "home", force, usable: { (h: VodHome) in !h.categories.isEmpty || !h.items.isEmpty }, map: { text in
                 VodMapper.home(try VodMapper.root(text, "首页"), uid, ref.site.categories, fix)
-            }, emit: show, load: {
+            }, emit: show, check: check, refresh: { cached, preview in
+                guard showsPreview, browse != nil else { return true }
+                var cards = cached.items
+                // A category-only home can already be showing the default first page.
+                if cards.isEmpty, allowFirstCategory, let tid = cached.categories.first?.id {
+                    cards = await cachedJarCategory(uid, tid, cached.initialFilters(tid))?.items ?? []
+                }
+                return try await allowJarRefresh(ref, cards: cards, since: preview)
+            }, load: {
+                try check()
+                // Read only on a real home refresh. Clear a former streak on any unsuccessful
+                // probe, including cancellation. These hints never grant permission to run Java.
+                let hintKey = prefix + EmptyRail.key
+                let previous: EmptyRail? = local?.splitHome != true ? nil : cache.get(uid, hintKey).flatMap {
+                    try? JSONDecoder().decode(EmptyRail.self, from: Data($0.text.utf8))
+                }
+                var nextHint: EmptyRail?
+                defer {
+                    if (try? check()) != nil {
+                        if let nextHint, let data = try? JSONEncoder().encode(nextHint) {
+                            cache.put(uid, hintKey, String(decoding: data, as: UTF8.self))
+                        } else if previous != nil {
+                            cache.put(uid, hintKey, "")
+                        }
+                    }
+                }
+                let started = ProcessInfo.processInfo.systemUptime
                 let text = try await call(ref, "首页", jar: .browse) { try $0.homeContent(filter: ref.site.filterable) }
-                // Local JavaHost already merged the rail. Let swr decode the
-                // response directly instead of parsing and re-encoding it here.
-                if ref.site.kind == .jar, platform.jar is LocalJarHost { return text }
+                // Legacy hosts already merge recommendations in the home call.
+                if let local, !local.splitHome { return text }
                 let o = try VodMapper.root(text, "首页")
+                if let local {
+                    let early = VodMapper.home(o, uid, ref.site.categories, fix)
+                    let usable = !early.categories.isEmpty || !early.items.isEmpty
+                    try check()
+                    if usable { show(Snapshot(value: early, fresh: false, awaitingRecommendations: true)) }
+                    let tid = early.categories.first?.id ?? ""
+                    let defaults = early.initialFilters(tid)
+                    let key = prefix + categoryKey(tid, defaults)
+                    var login = Self.jarLoginHint(o, ref.site.name, "首页")
+                    let eligible = login == nil && !tid.isEmpty && (!o.has("list") || o.optJSONArray("list")?.isEmpty == true)
+                    // Folders and settings buttons alone must never delay a site's only video rail.
+                    let hasCards = login == nil && early.items.lazy.filter { !$0.folder && $0.action.isEmpty }.prefix(6).count == 6
+                    let identity = LocalJarAuthorization.digest(ref.repo.jarSignature + (hasCards ? "cards|" : "") + key)
+                    var history: EmptyRail? = previous.flatMap {
+                        $0.identity == identity && (0.0..<900.0).contains(Date().timeIntervalSince($0.checked)) ? $0 : nil
+                    }
+                    if showsPreview, !force, hasCards {
+                        // Only the visible TVBox page may omit an optional second call. An
+                        // explicit refresh and other consumers still request the complete list.
+                        if var hint = history, hint.streak >= 2, hint.skips < 3 {
+                            hint.skips += 1
+                            nextHint = hint
+                            show(Snapshot(value: early, fresh: true))
+                            return nil
+                        }
+                        // A detail/play tap may already be waiting behind home. Check once,
+                        // without delaying the rail or reserving another request slot.
+                        let proceed = await local.operations.allowsRefresh(ref.uid, since: started)
+                        try check()
+                        if !proceed {
+                            nextHint = history
+                            show(Snapshot(value: early, fresh: true))
+                            return nil
+                        }
+                    }
+                    if allowFirstCategory, eligible, var hint = history, hint.streak >= 2, hint.skips < 3 {
+                        // Use the actual category cache and defaults. Never put category cards in the
+                        // recommendation list or cache an unprobed rail as a completed home refresh.
+                        do {
+                            let page: String
+                            let cached = force ? nil : cache.get(uid, key)
+                            let reuse = (cached?.ageMs ?? Self.freshMs) < Self.freshMs
+                            if reuse, let cached { page = cached.text }
+                            else {
+                                try check()
+                                page = try await call(ref, "分类", jar: .browse, retryStopped: false) {
+                                    try $0.categoryContent(tid: tid, pg: "1", filter: ref.site.filterable,
+                                                           extend: ref.site.filterable ? defaults : [:])
+                                }
+                            }
+                            let root = try VodMapper.root(page, "分类")
+                            let result = VodMapper.page(root, uid, 1, fix)
+                            try check()
+                            login = Self.jarLoginHint(root, ref.site.name, "分类")
+                            if !result.items.isEmpty, login == nil {
+                                if !reuse { cache.put(uid, key, page) }
+                                hint.skips += 1
+                                try check()
+                                nextHint = hint
+                                show(Snapshot(value: early, fresh: true))
+                                return nil
+                            }
+                        } catch {
+                            try check()
+                            if error is CancellationError { throw error }
+                            let message = SpiderErrors.text(error)
+                            if Self.isLoginHint(message) { login = message }
+                        }
+                        history = nil // The first category is no longer reliable. Try the rail now.
+                    }
+                    do {
+                        try check()
+                        let more = try await call(ref, "推荐", jar: .browse, retryStopped: false) { try $0.homeVideoContent() }
+                        try check()
+                        let rail = try VodMapper.root(more, "推荐")
+                        guard let list = rail.optJSONArray("list") else {
+                            throw LocalJarHost.sourceFailure(rail, site: ref.site.name, stage: "推荐", fallback: "没有返回视频列表")
+                        }
+                        login = login ?? Self.jarLoginHint(rail, ref.site.name, "推荐")
+                        if list.isEmpty {
+                            if let message = login {
+                                show(Snapshot(value: early, fresh: true, error: message))
+                                return nil
+                            }
+                            // LocalJarSpider has already rejected malformed lists and plugin errors.
+                            // A message-bearing empty result is ambiguous and must not train this hint.
+                            if eligible || hasCards, !rail.has("_missingRail"),
+                               ["msg", "message", "error", "errorCode"].allSatisfy({ rail.string($0).trimmed.isEmpty }) {
+                                try check()
+                                nextHint = EmptyRail(identity: identity, checked: Date(), streak: history == nil ? 1 : 2)
+                            }
+                            return text
+                        }
+                        // Keep the categories, filters and order of the first cards.
+                        // VodMapper.items de-duplicates entries shared by the two lists.
+                        let merged = o.put("list", (o.optJSONArray("list") ?? []) + list)
+                        if let login {
+                            show(Snapshot(value: VodMapper.home(merged, uid, ref.site.categories, fix), fresh: true, error: login))
+                            return nil
+                        }
+                        return merged.toString()
+                    } catch {
+                        try check()
+                        guard usable, !(error is CancellationError) else { throw error }
+                        let message = SpiderErrors.text(error)
+                        show(Snapshot(value: early, fresh: true, error: login ?? (Self.isLoginHint(message) ? message : nil)))
+                        return nil
+                    }
+                }
                 // the recommended rail is a second call for most spiders; its failure or delay never hides the categories
                 let cms = ref.site.kind == .cmsJson || ref.site.kind == .cmsXml
                 if cms || (o.optJSONArray("list") ?? []).isEmpty {
@@ -485,6 +693,15 @@ final class TVBoxEngine {
         }
     }
 
+    static func isLoginHint(_ text: String) -> Bool {
+        ["登录", "扫码", "login", "sign in", "signed in"].contains { text.localizedCaseInsensitiveContains($0) }
+    }
+
+    private static func jarLoginHint(_ root: JSONObject, _ site: String, _ stage: String) -> String? {
+        guard ["error", "errorCode", "msg", "message"].contains(where: { isLoginHint(root.string($0)) }) else { return nil }
+        return LocalJarHost.sourceFailure(root, site: site, stage: stage, fallback: "需要登录").localizedDescription
+    }
+
     private func categoryKey(_ tid: String, _ extend: [String: String]) -> String {
         "cat|\(tid)|" + extend.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
     }
@@ -492,28 +709,37 @@ final class TVBoxEngine {
     /// Read the selected JAR's first page without entering the spider or its request queue.
     func cachedJarCategory(_ uid: String, _ tid: String, _ extend: [String: String]) async -> VodPage? {
         guard let ref = site(uid), ref.site.kind == .jar, platform.jar is LocalJarHost else { return nil }
-        let access = LocalJarAuthorization.Verifier(ref.repo, source: ref.repo.config.jarOf(ref.site))
-        guard (try? access.check()) != nil,
-              let hit = cache.get(uid, categoryKey(tid, extend)),
+        guard let browse = try? jarBrowse(ref), (try? checkBrowse(browse, ref, uid)) != nil,
+              let hit = cache.get(uid, browse.prefix + categoryKey(tid, extend)),
               let root = try? VodMapper.root(hit.text, "分类") else { return nil }
         let page = VodMapper.page(root, uid, 1, fixer(ref))
-        guard !page.items.isEmpty, !Task.isCancelled, site(uid)?.repo.sameAs(ref.repo) == true,
-              (try? access.check()) != nil else { return nil }
+        guard !page.items.isEmpty, (try? checkBrowse(browse, ref, uid)) != nil else { return nil }
         return page
     }
 
     /// First pages come from the cache first; deeper pages are always fetched.
-    func category(_ uid: String, _ tid: String, _ page: Int, _ extend: [String: String] = [:], force: Bool = false) -> AsyncThrowingStream<Snapshot<VodPage>, Error> {
+    func category(_ uid: String, _ tid: String, _ page: Int, _ extend: [String: String] = [:], force: Bool = false, showsPreview: Bool = false) -> AsyncThrowingStream<Snapshot<VodPage>, Error> {
         stream { [self] emit in
             let ref = try need(uid)
             let fix = fixer(ref)
-            let load = { () async throws -> String in try await self.call(ref, "分类", jar: .browse) { try $0.categoryContent(tid: tid, pg: String(page), filter: ref.site.filterable, extend: ref.site.filterable ? extend : [:]) } }
+            let browse = try jarBrowse(ref)
+            func check() throws { try self.checkBrowse(browse, ref, uid) }
+            try check()
+            let load = { () async throws -> String in
+                try check()
+                return try await self.call(ref, "分类", jar: .browse) { try $0.categoryContent(tid: tid, pg: String(page), filter: ref.site.filterable, extend: ref.site.filterable ? extend : [:]) }
+            }
             if page > 1 {
-                emit(Snapshot(value: VodMapper.page(try VodMapper.root(try await load(), "分类"), uid, page, fix), fresh: true))
+                let result = VodMapper.page(try VodMapper.root(try await load(), "分类"), uid, page, fix)
+                try check()
+                emit(Snapshot(value: result, fresh: true))
                 return
             }
-            let key = categoryKey(tid, extend)
-            try await swr(uid, key, force, usable: { (p: VodPage) in !p.items.isEmpty }, map: { VodMapper.page(try VodMapper.root($0, "分类"), uid, 1, fix) }, emit: emit, load: load)
+            let key = (browse?.prefix ?? "") + categoryKey(tid, extend)
+            try await swr(uid, key, force, usable: { (p: VodPage) in !p.items.isEmpty }, map: { VodMapper.page(try VodMapper.root($0, "分类"), uid, 1, fix) }, emit: emit, check: check, refresh: { cached, preview in
+                guard showsPreview, browse != nil else { return true }
+                return try await allowJarRefresh(ref, cards: cached.items, since: preview)
+            }, load: load)
         }
     }
 
@@ -555,15 +781,17 @@ final class TVBoxEngine {
 
     func detail(_ uid: String, _ id: String, preparePlayback: Bool = false) async throws -> HGSeriesDetail {
         let ref = try need(uid)
-        func fetch(_ sourceID: String) async throws -> HGSeriesDetail {
+        func fetch(_ sourceID: String, stats: JarLineStats? = nil) async throws -> HGSeriesDetail {
             let text = try await self.call(ref, "详情", priority: true) { try $0.detailContent(ids: [id]) }
-            return try VodMapper.detail(try VodMapper.root(text, "详情"), sourceID, id, ref.site, self.fixer(ref))
+            let scores = stats?.scores(site: ref.uid, parser: ref.repo.parse, revision: JarQuarkSession.revision(for: ref.repo.id))
+            return try VodMapper.detail(try VodMapper.root(text, "详情"), sourceID, id, ref.site, scores: scores ?? [:], self.fixer(ref))
         }
         guard ref.site.kind == .jar, platform.jar is LocalJarHost else { return try await fetch(uid) }
         try Task.checkCancellation()
         let access = LocalJarAuthorization.Verifier(ref.repo, source: ref.repo.config.jarOf(ref.site))
         try access.check()
         let repoID = ref.repo.id
+        if let host = platform.jar as? LocalJarHost { await host.operations.noteTap(ref.uid) }
         let group = try locked { () throws -> JarDetailRequests in
             guard sites[ref.uid]?.repo.sameAs(ref.repo) == true else { throw CancellationError() }
             if let existing = jarDetails[repoID] { return existing }
@@ -572,7 +800,8 @@ final class TVBoxEngine {
             return new
         }
         var detail = try await group.load(site: ref.uid, video: id) {
-            let mapped = try await fetch(ref.uid)
+            let stats = self.locked { self.jarPlayback[repoID]?.lineStats }
+            let mapped = try await fetch(ref.uid, stats: stats)
             try access.check()
             return mapped
         }
@@ -581,7 +810,7 @@ final class TVBoxEngine {
         if ContentFilter.isBlocked([detail.title] + detail.tags) { throw TVBoxError("该内容已被过滤") }
         // Keep the caller's migrated source alias. Line ids and episode indices stay untouched.
         detail.source = .tvbox(uid)
-        if preparePlayback, !Task.isCancelled, detail.lines.contains(where: { !$0.episodes.isEmpty && JarQuark.matches($0.name) }) {
+        if preparePlayback, !Task.isCancelled, detail.lines.contains(where: { !$0.episodes.isEmpty && JarQuark.drive(for: $0.name) != nil }) {
             scheduleQuarkActivity(ref, id, group)
         }
         return detail
@@ -615,7 +844,7 @@ final class TVBoxEngine {
             #endif
             try? await host.background.runIfFree {
                 try await host.operations.prepareIfIdle {
-                    try await existing.callIfIdle(8_000, "准备夸克播放") { spider in
+                    try await existing.callIfIdle(8_000, "准备网盘播放") { spider in
                         guard self.locked({ self.pendingActivity?.token == token && self.sessions[key] === existing &&
                             self.jarDetails[repoID] === group }), JarQuarkSession.revision(for: repoID) == revision else { return }
                         try (spider as? LocalJarSpider)?.preparePlaybackIfNeeded(detail: id)
@@ -669,6 +898,7 @@ final class TVBoxEngine {
         let revision = JarQuarkSession.revision(for: repoID)
         let access = LocalJarAuthorization.Verifier(ref.repo, source: ref.repo.config.jarOf(ref.site))
         try access.check()
+        if let host = platform.jar as? LocalJarHost { await host.operations.noteTap(ref.uid) }
         let group = try locked { () throws -> JarPlaybackRequests in
             guard let current = sites[ref.uid], current.repo.id == repoID, current.repo.sameAs(ref.repo),
                   current.repo.parse == ref.repo.parse, current.site == ref.site else { throw CancellationError() }
@@ -682,7 +912,7 @@ final class TVBoxEngine {
         let resolved = try await group.load(key) { [self] in
             try access.check()
             guard JarQuarkSession.revision(for: repoID) == revision else { throw CancellationError() }
-            return try await resolvePlayback(ref, vid, flag, id, revision: revision)
+            return try await resolvePlayback(ref, vid, flag, id, revision: revision, group: group)
         }
         // A scan in this very call can change the login revision. Let it finish,
         // but never return a result from a removed, restarted or revoked source.
@@ -692,20 +922,41 @@ final class TVBoxEngine {
     }
 
     private func resolvePlayback(_ ref: SiteRef, _ vid: String, _ flag: String, _ id: String,
-                                 revision: UInt64?) async throws -> HGResolvedVideo {
+                                 revision: UInt64?, group: JarPlaybackRequests? = nil) async throws -> HGResolvedVideo {
         let config = ref.repo.config
         // A JAR may present an authorization prompt. Never replay it automatically.
-        let text = try await call(ref, "播放", priority: true, retryStopped: revision == nil) { spider in
+        let (text, start) = try await call(ref, "播放", priority: true, retryStopped: revision == nil) { spider -> (String, TimeInterval) in
             if let local = spider as? LocalJarSpider, let episode = TVBoxId.parseEpisode(vid) {
                 // This call may have waited in the native queue through a login change.
                 if let revision, JarQuarkSession.revision(for: ref.repo.id) != revision { throw CancellationError() }
-                return try local.play(flag: flag, id: id, detail: episode.id, episodeIndex: episode.index)
+                let began = ProcessInfo.processInfo.systemUptime
+                return (try local.play(flag: flag, id: id, detail: episode.id, episodeIndex: episode.index), began)
             }
-            return try spider.playerContent(flag: flag, id: id, vipFlags: config.flags)
+            return (try spider.playerContent(flag: flag, id: id, vipFlags: config.flags), 0)
+        }
+        // Inside the shared worker, once per resolve. Queue and JVM startup
+        // aren't attributed to a line, nor are cancellations or login changes.
+        func observe(_ resolved: Bool) {
+            guard let revision, let group, start > 0, !Task.isCancelled,
+                  let episode = TVBoxId.parseEpisode(vid),
+                  JarQuarkSession.revision(for: ref.repo.id) == revision,
+                  locked({ jarPlayback[ref.repo.id] === group }) else { return }
+            group.lineStats.record(site: ref.uid, parser: ref.repo.parse, revision: revision,
+                                   index: episode.line, flag: flag,
+                                   duration: resolved ? ProcessInfo.processInfo.systemUptime - start : nil)
         }
         if text.trimmed.isEmpty { throw ProviderError.upstream("站点没有返回播放信息") }
-        let r = try PlayerResult.parse(text)
         let localJar = revision != nil
+        let reply = localJar ? LenientJson.objectOrNull(text) : nil
+        let r: PlayerResult
+        if let reply { r = PlayerResult.fromJSON(reply) }
+        else { r = try PlayerResult.parse(text) }
+        let canLearn = reply.map(Self.canLearnJarLine) ?? false
+        if canLearn, r.urls.isEmpty, r.message.isEmpty, r.playUrl.isEmpty,
+           let reply, reply.has("url"),
+           reply.keys.allSatisfy({ ["url", "parse", "jx", "flag", "header", "headers"].contains($0) }) {
+            observe(false)
+        }
         let streamStart = ProcessInfo.processInfo.systemUptime
         var built = false
         defer { if localJar { JarTiming.record(.stream, since: streamStart, success: built) } }
@@ -731,7 +982,29 @@ final class TVBoxEngine {
         }
         guard let first = streams.first else { throw refused ?? ProviderError.upstream(r.message.nonEmptyOr("没有可播放的地址")) }
         built = true
+        if canLearn { observe(true) }
         return HGResolvedVideo(vid: vid, url: first.url, key: nil, duration: nil, expiresAt: nil, err: nil, streams: streams, danmaku: r.danmaku.nilIfEmpty.map(fix))
+    }
+
+    /// Plugins may return a placeholder video alongside a login or error notice.
+    /// Let the player handle it as before, but never train either outcome on it.
+    private static func canLearnJarLine(_ reply: JSONObject) -> Bool {
+        for key in reply.keys where !reply.isNull(key) {
+            let accepted: [String]
+            switch key.lowercased().replacingOccurrences(of: "_", with: "") {
+            case "error", "errorcode", "err", "errno", "needlogin", "loginrequired":
+                accepted = ["", "0", "false", "null"]
+            case "msg", "message", "errmsg", "errormsg", "errormessage", "tip", "notice":
+                accepted = ["", "ok", "success", "成功", "请求成功", "操作成功"]
+            case "code", "status", "statuscode":
+                accepted = ["", "0", "1", "200", "ok", "success", "true"]
+            case "success":
+                accepted = ["1", "true"]
+            default: continue
+            }
+            if !accepted.contains(reply.string(key).trimmed.lowercased()) { return false }
+        }
+        return true
     }
 
     private func chain(_ repo: RepoRuntime, _ jar: String) -> ParseChain {

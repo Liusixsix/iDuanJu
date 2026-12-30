@@ -274,13 +274,28 @@ struct KeptPages<Key: Hashable, Page: View>: View {
 
 extension View {
     /// Configuration trust permits script sites. Running JARs locally always requires a second decision.
-    func tvboxJarDialog(_ repo: Binding<TVBoxRepo?>) -> some View {
+    func tvboxJarDialog(_ repo: Binding<TVBoxRepo?>, site: TVBoxSiteRef? = nil,
+                        load: ((TVBoxRepo, TVBoxSiteRef) -> Void)? = nil) -> some View {
         let r = repo.wrappedValue
+        let cold = r != nil && LocalJarHost.isAvailable && LocalJarHost.shared.startup?.isIdle == true
+        let target = load == nil ? nil : site
+        let hint = target.map { "\n\n选择加载本站后，会立即运行「\($0.site.name)」的站点代码。" }
+            ?? (cold ? "\n\n预热只启动内置 Java 引擎，不会下载或运行站点代码。" : "")
         return dsDialog("本次允许在本机运行 JAR？", isPresented: Binding(get: { repo.wrappedValue != nil }, set: { if !$0 { repo.wrappedValue = nil } }),
-                        message: "「\(r?.name ?? "")」的 JAR 可使用本应用的权限读写数据、访问网络。只授权可靠来源。\n\n如果上次运行 JAR 时应用异常退出，再次使用该引擎可能导致应用再次退出。\n\n授权仅限本次运行，重启应用后需重新开启。") {
-            [.cancel("暂不"), .primary("仅本次允许", disabled: { !LocalJarHost.isAvailable }) {
+                        message: "「\(r?.name ?? "")」的 JAR 可使用本应用的权限读写数据、访问网络。只授权可靠来源。\n\n如果上次运行 JAR 时应用异常退出，再次使用该引擎可能导致应用再次退出。\n\n授权仅限本次运行，重启应用后需重新开启。\(hint)") {
+            let allow = DSDialogAction(title: target == nil ? "仅本次允许" : "仅授权，暂不加载",
+                                       role: cold || target != nil ? .normal : .primary, disabled: { !LocalJarHost.isAvailable }) {
                 if let r { TVBoxStore.shared.setJarAllowed(r, true) }
-            }]
+            }
+            if let r, let target, let load {
+                return [.primary("本次允许并加载本站", disabled: { !LocalJarHost.isAvailable }) {
+                    load(r, target)
+                }, allow, .cancel("暂不")]
+            }
+            guard cold else { return [.cancel("暂不"), allow] }
+            return [.primary("本次允许并预热引擎", disabled: { !LocalJarHost.isAvailable }) {
+                if let r { TVBoxStore.shared.setJarAllowed(r, true, prewarm: true) }
+            }, allow, .cancel("暂不")]
         }
     }
 

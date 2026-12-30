@@ -17,6 +17,7 @@ actor JarRequestGate {
     private var activeSites = Set<String>()
     private let waitMs: Int
     var waiterCount: Int { queue.count }
+    var isIdle: Bool { free == capacity && queue.isEmpty }
 
     init(_ capacity: Int, waitMs: Int = 8_000) {
         self.capacity = capacity
@@ -28,6 +29,21 @@ actor JarRequestGate {
     func prepareIfIdle(_ operation: @escaping () async throws -> Void) async throws {
         guard free == capacity, free > 1 else { return }
         try await run(interactive: false, operation)
+    }
+
+    // A stale list is already usable. Give an immediate tap the serial spider
+    // before starting a refresh. Even a detail cache hit counts as an intent.
+    private var taps = [String: TimeInterval]()
+
+    func noteTap(_ site: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        taps = taps.filter { now - $0.value < 10 }
+        taps[site] = now
+    }
+
+    func allowsRefresh(_ site: String, since preview: TimeInterval) -> Bool {
+        free > 0 && available(site) && !queue.contains { $0.site == site || $0.priority }
+            && (taps[site] ?? -1) < preview
     }
 
     private func available(_ site: String?) -> Bool {

@@ -1281,6 +1281,484 @@ final class TVBoxEngineTests: XCTestCase {
         XCTAssertEqual(starts.value, 1)
     }
 
+    private func splitJarHome(_ reply: @escaping ([String: Any]) throws -> String) throws
+        -> (engine: TVBoxEngine, uid: String, repo: RepoRuntime, host: LocalJarHost) {
+        let id = UUID().uuidString
+        let c = TVBoxConfig(spider: "clan://localhost/offline.jar", sites: [
+            TVBoxSite(key: "a", name: "离线", type: 3, api: "csp_Offline")
+        ])
+        try JarFixture.jar().write(to: tmp.appendingPathComponent("local/offline.jar"))
+        let host = LocalJarHost(directory: tmp.appendingPathComponent("jar"), splitHome: true) { raw in
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+            if payload["command"] as? String == "cancel" { return try reply(["cancel": true]) }
+            let params = try XCTUnwrap(payload["params"] as? [String: Any])
+            if params["_warm"] != nil { return #"{"result":{}}"# }
+            return try reply(params)
+        }
+        let local = makeEngine(jarHost: host)
+        let repo = RepoRuntime(id, "离线", c, trusted: true, allowPrivate: false, local: true)
+        LocalJarAuthorization.setAllowed(true, for: id, config: c)
+        local.setRepos([repo], active: id)
+        addTeardownBlock {
+            local.shutdown()
+            LocalJarAuthorization.setAllowed(false, for: id, config: c)
+        }
+        return (local, TVBoxConfig.siteUid(id, "a"), repo, host)
+    }
+
+    private func splitJarCache(_ uid: String, _ repo: RepoRuntime, _ key: String, generation: String = "") -> TVBoxCache.Hit? {
+        let prefix = "jar|" + LocalJarAuthorization.digest(repo.jarSignature + generation) + "|"
+        return TVBoxCache(tmp.appendingPathComponent("cache")).get(uid, prefix + key)
+    }
+
+    private func seedStaleJarPage(_ uid: String, _ repo: RepoRuntime, key: String, categoryOnly: Bool = false) throws {
+        let dir = tmp.appendingPathComponent("cache")
+        let prefix = "jar|" + LocalJarAuthorization.digest(repo.jarSignature) + "|"
+        let category = #"{"class":[{"type_id":"1","type_name":"分类"}],"list":[]}"#
+        TVBoxCache(dir).put(uid, prefix + key, categoryOnly ? category : #"{"list":[{"vod_id":"1","vod_name":"旧片"}]}"#)
+        let files = try XCTUnwrap(FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey]))
+        for case let file as URL in files where try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true {
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -300)], ofItemAtPath: file.path)
+        }
+    }
+
+    func testStaleJarPreviewDefersToDetailAndPlayWithoutExtendingFreshness() async throws {
+        let refreshes = Counter(), details = Counter(), plays = Counter()
+        let site = try splitJarHome { params in
+            if params["ids"] != nil {
+                details.add()
+                return #"{"result":{"list":[{"vod_id":"1","vod_name":"测试","vod_play_from":"线路","vod_play_url":"正片$abc"}]}}"#
+            }
+            if params["play"] != nil {
+                plays.add()
+                return #"{"result":{"parse":0,"url":"https://v.example/episode.m3u8"}}"#
+            }
+            if params["spiderUI"] != nil { return #"{"result":{"ui":{}}}"# }
+            refreshes.add()
+            return #"{"result":{"list":[{"vod_id":"2","vod_name":"更新"}]}}"#
+        }
+        try seedStaleJarPage(site.uid, site.repo, key: "home")
+        try seedStaleJarPage(site.uid, site.repo, key: "cat|1|")
+        var home = site.engine.home(site.uid, showsPreview: true).makeAsyncIterator()
+        let old = try await home.next()
+        XCTAssertEqual(old?.value.items.first?.title, "旧片")
+        XCTAssertEqual(old?.fresh, false)
+        let detail = try await site.engine.detail(site.uid, "1")
+        let end = try await home.next()
+        XCTAssertNil(end)
+        XCTAssertEqual(details.value, 1)
+        XCTAssertEqual(refreshes.value, 0)
+        var cat = site.engine.category(site.uid, "1", 1, showsPreview: true).makeAsyncIterator()
+        let preview = try await cat.next()
+        XCTAssertEqual(preview?.fresh, false)
+        let episode = try XCTUnwrap(detail.episodes.first)
+        _ = try await site.engine.resolve(site.uid, episode)
+        let finished = try await cat.next()
+        XCTAssertNil(finished)
+        XCTAssertEqual(plays.value, 1)
+        XCTAssertEqual(refreshes.value, 0)
+        let idle = try await collect(site.engine.category(site.uid, "1", 1, showsPreview: true))
+        XCTAssertEqual(idle.map(\.fresh), [false, true])
+        XCTAssertEqual(idle.last?.value.items.first?.title, "更新")
+        XCTAssertEqual(refreshes.value, 1)
+        let manual = try await collect(site.engine.home(site.uid, force: true, showsPreview: true))
+        XCTAssertEqual(manual.last?.fresh, true)
+        XCTAssertEqual(refreshes.value, 3)
+    }
+
+    func testRevokingJarDuringStalePreviewStopsRefresh() async throws {
+        let site = try splitJarHome { _ in XCTFail("revoked refresh"); return #"{"result":{}}"# }
+        try seedStaleJarPage(site.uid, site.repo, key: "home")
+        var stream = site.engine.home(site.uid, showsPreview: true).makeAsyncIterator()
+        let first = try await stream.next()
+        XCTAssertEqual(first?.fresh, false)
+        LocalJarAuthorization.setAllowed(false, for: site.repo.id, config: site.repo.config)
+        do { _ = try await stream.next(); XCTFail("grant not rechecked") } catch {}
+    }
+
+    func testOnlyVisibleCategoryPreviewDefersJarRefresh() async throws {
+        let refreshes = Counter()
+        let site = try splitJarHome { params in
+            if params["ids"] != nil {
+                return #"{"result":{"list":[{"vod_id":"1","vod_name":"测试","vod_play_from":"线路","vod_play_url":"正片$abc"}]}}"#
+            }
+            refreshes.add()
+            return #"{"result":{"list":[{"vod_id":"2","vod_name":"更新"}]}}"#
+        }
+        try seedStaleJarPage(site.uid, site.repo, key: "home", categoryOnly: true)
+        try seedStaleJarPage(site.uid, site.repo, key: "cat|1|")
+        _ = try await site.engine.detail(site.uid, "1")
+        var home = site.engine.home(site.uid, allowFirstCategory: true, showsPreview: true).makeAsyncIterator()
+        let preview = try await home.next()
+        XCTAssertEqual(preview?.value.categories.first?.id, "1")
+        _ = try await site.engine.detail(site.uid, "1") // Even a cache hit must suppress the refresh.
+        let end = try await home.next()
+        XCTAssertNil(end)
+        XCTAssertEqual(refreshes.value, 0)
+        let hidden = try await collect(site.engine.home(site.uid))
+        XCTAssertEqual(hidden.last?.fresh, true)
+        XCTAssertEqual(refreshes.value, 2)
+    }
+
+    private var jarHomeCards: String {
+        let cards = (1...6).map { #"{"vod_id":"\#($0)","vod_name":"片\#($0)"}"# }
+        return #"{"result":{"list":[\#(cards.joined(separator: ","))]}}"#
+    }
+
+    func testJarHomeWithCardsYieldsToTapWithoutCachingPartialRail() async throws {
+        let cards = jarHomeCards
+        let started = expectation(description: "home awaiting reply")
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let site = try splitJarHome { params in
+            XCTAssertNotNil(params["_homeOnly"])
+            started.fulfill()
+            XCTAssertEqual(gate.wait(timeout: .now() + 5), .success)
+            return cards
+        }
+        let stream = site.engine.home(site.uid, showsPreview: true)
+        await fulfillment(of: [started], timeout: 3)
+        await site.host.operations.noteTap(site.uid)
+        gate.signal()
+        let frames = try await collect(stream)
+        XCTAssertEqual(frames.last?.value.items.count, 6)
+        XCTAssertEqual(frames.last?.fresh, true)
+        XCTAssertNil(splitJarCache(site.uid, site.repo, "home"))
+    }
+
+    func testJarVisibleCardsSkipOnlyProvenEmptyRailAndRefreshCanRecover() async throws {
+        let cards = jarHomeCards, rails = Counter()
+        let site = try splitJarHome { params in
+            if params["_homeOnly"] != nil { return cards }
+            XCTAssertNotNil(params["_recommendationsOnly"])
+            if rails.add() <= 2 { return #"{"result":{"list":[]}}"# }
+            return #"{"result":{"list":[{"vod_id":"7","vod_name":"新增推荐"}]}}"#
+        }
+        for _ in 0..<2 { _ = try await collect(site.engine.home(site.uid, force: true, showsPreview: true)) }
+        XCTAssertEqual(rails.value, 2)
+        // Reopen with the small hint but no home payload.
+        let prefix = "jar|" + LocalJarAuthorization.digest(site.repo.jarSignature) + "|"
+        TVBoxCache(tmp.appendingPathComponent("cache")).put(site.uid, prefix + "home", "")
+        let reopened = makeEngine(jarHost: site.host)
+        reopened.setRepos([site.repo], active: site.repo.id)
+        defer { reopened.shutdown() }
+        let frames = try await collect(reopened.home(site.uid, showsPreview: true))
+        XCTAssertEqual(frames.last?.value.items.count, 6)
+        XCTAssertEqual(rails.value, 2)
+        XCTAssertEqual(splitJarCache(site.uid, site.repo, "home")?.text, "")
+        let refreshed = try await collect(reopened.home(site.uid, force: true, showsPreview: true))
+        XCTAssertEqual(refreshed.last?.value.items.last?.title, "新增推荐")
+        XCTAssertEqual(rails.value, 3)
+    }
+
+    func testJarGridWaitsForScrollAndOtherFeedsStayEager() {
+        XCTAssertFalse(VodPaging.jar(hasMore: true).shouldPrefetch(scrolled: false))
+        XCTAssertTrue(VodPaging.jar(hasMore: true).shouldPrefetch(scrolled: true))
+        XCTAssertFalse(VodPaging.jar(hasMore: false).shouldPrefetch(scrolled: true))
+        XCTAssertTrue(VodPaging.eager.shouldPrefetch(scrolled: false))
+    }
+
+    func testSplitJarHomeShowsCardsBeforeRailAndCachesMergedResponse() async throws {
+        let gate = DispatchSemaphore(value: 0), calls = Counter()
+        defer { gate.signal() }
+        let site = try splitJarHome { params in
+            calls.add()
+            if params["_homeOnly"] as? Bool == true {
+                return #"{"result":{"class":[{"type_id":"1","type_name":"分类"}],"list":[{"vod_id":"1","vod_name":"首批"}]}}"#
+            }
+            XCTAssertEqual(params["_recommendationsOnly"] as? Bool, true)
+            XCTAssertEqual(gate.wait(timeout: .now() + 5), .success)
+            return #"{"result":{"class":[],"list":[{"vod_id":"1","vod_name":"首批"},{"vod_id":"2","vod_name":"推荐"}]}}"#
+        }
+        var stream = site.engine.home(site.uid).makeAsyncIterator()
+        let first = try await stream.next()
+        XCTAssertEqual(first?.fresh, false)
+        XCTAssertEqual(first?.value.categories.map(\.id), ["1"])
+        XCTAssertEqual(first?.value.items.map(\.title), ["首批"])
+        XCTAssertNil(splitJarCache(site.uid, site.repo, "home"))
+        gate.signal()
+        let final = try await stream.next()
+        XCTAssertEqual(final?.fresh, true)
+        XCTAssertEqual(final?.value.categories.map(\.id), ["1"])
+        XCTAssertEqual(final?.value.items.map(\.title), ["首批", "推荐"])
+        XCTAssertNotNil(splitJarCache(site.uid, site.repo, "home"))
+        let hit = try await collect(site.engine.home(site.uid))
+        XCTAssertEqual(hit.map(\.fresh), [true])
+        XCTAssertEqual(hit.first?.value, final?.value)
+        XCTAssertEqual(calls.value, 2)
+    }
+
+    func testSplitJarFailedOrEmptyRailKeepsFirstCardsAndFailureIsRetried() async throws {
+        let rails = Counter()
+        let site = try splitJarHome { params in
+            if params["_homeOnly"] as? Bool == true {
+                return #"{"result":{"list":[{"vod_id":"1","vod_name":"首页"}]}}"#
+            }
+            XCTAssertEqual(params["_recommendationsOnly"] as? Bool, true)
+            if rails.add() == 1 { return #"{"errorCode":"source_network","error":"UnknownHostException"}"# }
+            return #"{"result":{"list":[]}}"#
+        }
+        for _ in 0..<2 {
+            let frames = try await collect(site.engine.home(site.uid))
+            XCTAssertEqual(frames.map(\.fresh), [false, true])
+            XCTAssertEqual(frames.last?.value.items.map(\.title), ["首页"])
+        }
+        XCTAssertEqual(rails.value, 2)
+    }
+
+    func testSplitJarHomeWithoutInitialDataRequiresAWorkingRail() async throws {
+        let rails = Counter()
+        let site = try splitJarHome { params in
+            if params["_homeOnly"] as? Bool == true { return #"{"result":{}}"# }
+            XCTAssertEqual(params["_recommendationsOnly"] as? Bool, true)
+            if rails.add() == 1 { return #"{"errorCode":"source_network","error":"UnknownHostException"}"# }
+            return #"{"result":{"list":[{"vod_id":"1","vod_name":"推荐"}]}}"#
+        }
+        let error = await failure { _ = try await self.collect(site.engine.home(site.uid)) }
+        XCTAssertTrue(error.contains("域名"), error)
+        let frames = try await collect(site.engine.home(site.uid))
+        XCTAssertEqual(frames.map(\.fresh), [true])
+        XCTAssertEqual(frames.first?.value.items.map(\.title), ["推荐"])
+    }
+
+    @MainActor func testSplitJarCategoryTapCancelsRailWithoutCancellingFeed() async throws {
+        let started = expectation(description: "Recommendation request started")
+        let gate = DispatchSemaphore(value: 0), cancelled = Counter()
+        defer { gate.signal() }
+        let site = try splitJarHome { params in
+            if params["cancel"] != nil { cancelled.add(); gate.signal(); return #"{"result":{}}"# }
+            if params["_homeOnly"] as? Bool == true {
+                return #"{"result":{"class":[{"type_id":"1","type_name":"一"},{"type_id":"2","type_name":"二"}]}}"#
+            }
+            if params["t"] as? String == "2" {
+                return #"{"result":{"list":[{"vod_id":"1","vod_name":"所选分类"}]}}"#
+            }
+            XCTAssertEqual(params["_recommendationsOnly"] as? Bool, true)
+            started.fulfill()
+            XCTAssertEqual(gate.wait(timeout: .now() + 5), .success)
+            return #"{"result":{"list":[{"vod_id":"1","vod_name":"迟到的推荐"}]}}"#
+        }
+        let pane = SitePane(site.uid, engine: site.engine)
+        pane.ensure()
+        await fulfillment(of: [started], timeout: 3)
+        for _ in 0..<100 where pane.categories.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(pane.categories.map(\.id), ["1", "2"])
+        pane.category = "2"
+        let feed = pane.feed(FeedKey(tid: "2"))
+        await feed.reload()
+        XCTAssertEqual(cancelled.value, 1)
+        XCTAssertEqual(pane.category, "2")
+        XCTAssertEqual(feed.cells.map(\.item.title), ["所选分类"])
+        XCTAssertTrue(pane.cells.isEmpty)
+        XCTAssertNil(splitJarCache(site.uid, site.repo, "home"))
+    }
+
+    @MainActor func testSplitJarLeavingSiteCancelsRailAndKeepsOnlyVisibleCards() async throws {
+        let started = expectation(description: "Recommendation request started")
+        let cancelled = expectation(description: "Abandoned recommendation cancelled")
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let site = try splitJarHome { params in
+            if params["cancel"] != nil {
+                gate.signal()
+                cancelled.fulfill()
+                return #"{"result":{}}"#
+            }
+            if params["_homeOnly"] as? Bool == true {
+                return #"{"result":{"list":[{"vod_id":"1","vod_name":"首批"}]}}"#
+            }
+            started.fulfill()
+            XCTAssertEqual(gate.wait(timeout: .now() + 5), .success)
+            return #"{"result":{"list":[{"vod_id":"late","vod_name":"迟到的推荐"}]}}"#
+        }
+        let hub = TVBoxHubModel(engine: site.engine)
+        let pane = hub.site(site.uid, "stamp")
+        hub.activateSite(pane)
+        await fulfillment(of: [started], timeout: 3)
+        for _ in 0..<100 where pane.cells.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        hub.activateSite(nil)
+        await fulfillment(of: [cancelled], timeout: 3)
+        XCTAssertFalse(pane.loading)
+        XCTAssertEqual(pane.cells.map(\.item.title), ["首批"])
+        XCTAssertNil(site.engine.knownHome(site.uid))
+        XCTAssertNil(splitJarCache(site.uid, site.repo, "home"))
+    }
+
+    func testSplitJarRevocationDiscardsLateRailAndPartialCache() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let site = try splitJarHome { params in
+            if params["_homeOnly"] as? Bool == true {
+                return #"{"result":{"class":[{"type_id":"1","type_name":"分类"}]}}"#
+            }
+            _ = gate.wait(timeout: .now() + 5)
+            return #"{"result":{"list":[{"vod_id":"late","vod_name":"迟到的推荐"}]}}"#
+        }
+        var stream = site.engine.home(site.uid).makeAsyncIterator()
+        let first = try await stream.next()
+        XCTAssertEqual(first?.fresh, false)
+        LocalJarAuthorization.setAllowed(false, for: site.repo.id, config: site.repo.config)
+        gate.signal()
+        _ = await failure { _ = try await stream.next() }
+        XCTAssertNil(splitJarCache(site.uid, site.repo, "home"))
+    }
+
+    @MainActor func testSplitJarRepeatedEmptyRailsReuseFirstCategoryAndReprobe() async throws {
+        let rails = Counter(), categories = Counter()
+        let site = try splitJarHome { params in
+            if params["_homeOnly"] != nil {
+                return #"{"result":{"class":[{"type_id":"1","type_name":"分类"}],"filters":{"1":[{"key":"year","init":"2025","value":[{"n":"今年","v":"2025"}]}]}}}"#
+            }
+            if params["t"] as? String == "1" {
+                categories.add()
+                return #"{"result":{"list":[{"vod_id":"v","vod_name":"首分类"}]}}"#
+            }
+            XCTAssertEqual(params["_recommendationsOnly"] as? Bool, true)
+            if rails.add() <= 2 { return #"{"result":{"list":[]}}"# }
+            return #"{"result":{"list":[{"vod_id":"r","vod_name":"恢复推荐"}]}}"#
+        }
+        for _ in 0..<2 {
+            _ = try await collect(site.engine.home(site.uid, force: true, allowFirstCategory: true))
+        }
+        XCTAssertEqual(rails.value, 2)
+        XCTAssertEqual(categories.value, 0)
+        let pane = SitePane(site.uid, engine: site.engine)
+        await pane.reload()
+        XCTAssertEqual(pane.category, "1")
+        XCTAssertTrue(pane.cells.isEmpty)
+        XCTAssertEqual(pane.picked("1"), ["year": "2025"])
+        let pages = try await collect(site.engine.category(site.uid, "1", 1, pane.picked("1")))
+        XCTAssertEqual(pages.map(\.fresh), [true])
+        XCTAssertEqual(pages.first?.value.items.map(\.title), ["首分类"])
+        XCTAssertEqual(categories.value, 1)
+        for _ in 0..<2 {
+            _ = try await collect(site.engine.home(site.uid, force: true, allowFirstCategory: true))
+        }
+        XCTAssertEqual(categories.value, 3)
+        XCTAssertEqual(rails.value, 2)
+        let next = try await collect(site.engine.home(site.uid, force: true, allowFirstCategory: true))
+        XCTAssertEqual(next.last?.value.items.map(\.title), ["恢复推荐"])
+        XCTAssertEqual(rails.value, 3)
+    }
+
+    func testMissingRecommendationFieldIsNotAnEmptyRailSample() async throws {
+        let rails = Counter()
+        let site = try splitJarHome { params in
+            if params["_homeOnly"] != nil { return #"{"result":{"class":[{"type_id":"1","type_name":"分类"}]}}"# }
+            XCTAssertNil(params["t"], "An absent list must not promote the first category")
+            rails.add()
+            return #"{"result":{"list":[],"_missingRail":true}}"#
+        }
+        for _ in 0..<3 {
+            _ = try await collect(site.engine.home(site.uid, force: true, allowFirstCategory: true))
+        }
+        XCTAssertEqual(rails.value, 3)
+    }
+
+    func testSplitJarFailedRailBreaksEmptyStreakAndEmptyCategoryFallsBack() async throws {
+        let rails = Counter(), categories = Counter()
+        let site = try splitJarHome { params in
+            if params["_homeOnly"] != nil { return #"{"result":{"class":[{"type_id":"1","type_name":"分类"}]}}"# }
+            if params["t"] != nil { categories.add(); return #"{"result":{"list":[]}}"# }
+            switch rails.add() {
+            case 2: return #"{"errorCode":"source_network","error":"UnknownHostException"}"#
+            case 5: return #"{"result":{"list":[{"vod_id":"r","vod_name":"可用推荐"}]}}"#
+            default: return #"{"result":{"list":[]}}"#
+            }
+        }
+        for _ in 0..<4 {
+            _ = try await collect(site.engine.home(site.uid, force: true, allowFirstCategory: true))
+        }
+        XCTAssertEqual(categories.value, 0)
+        let fallback = try await collect(site.engine.home(site.uid, force: true, allowFirstCategory: true))
+        XCTAssertEqual(fallback.last?.value.items.map(\.title), ["可用推荐"])
+        XCTAssertEqual(categories.value, 1)
+        XCTAssertEqual(rails.value, 5)
+        XCTAssertNil(splitJarCache(site.uid, site.repo, "cat|1|"))
+    }
+
+    @MainActor func testSplitJarCategoryPreferenceRespectsManualChoiceAndLogin() async throws {
+        let rails = Counter(), categories = Counter()
+        let site = try splitJarHome { params in
+            if params["_homeOnly"] != nil {
+                return #"{"result":{"class":[{"type_id":"1","type_name":"一"},{"type_id":"2","type_name":"二"}]}}"#
+            }
+            if params["t"] != nil { categories.add(); return #"{"result":{"error":"请先登录"}}"# }
+            rails.add()
+            return #"{"result":{"list":[]}}"#
+        }
+        for _ in 0..<2 { _ = try await collect(site.engine.home(site.uid, force: true)) }
+        let manual = SitePane(site.uid, engine: site.engine)
+        manual.category = "2"
+        await manual.reload()
+        XCTAssertEqual(manual.category, "2")
+        XCTAssertEqual(categories.value, 0)
+        let fresh = SitePane(site.uid, engine: site.engine)
+        await fresh.reload()
+        XCTAssertEqual(rails.value, 4)
+        XCTAssertEqual(categories.value, 1)
+        XCTAssertTrue(fresh.error?.contains("登录") == true, fresh.error ?? "")
+        XCTAssertEqual(fresh.category, "")
+    }
+
+    @MainActor func testSplitJarCategoryCacheRequiresGrantAndIsolatesAccountChanges() async throws {
+        let rails = Counter(), categories = Counter()
+        let site = try splitJarHome { params in
+            if params["_homeOnly"] != nil { return #"{"result":{"class":[{"type_id":"1","type_name":"分类"}]}}"# }
+            if params["t"] != nil {
+                if categories.add() == 1 { return #"{"result":{"list":[{"vod_id":"a","vod_name":"旧分类"}]}}"# }
+                return #"{"result":{"list":[{"vod_id":"b","vod_name":"新分类"}]}}"#
+            }
+            if rails.add() <= 2 { return #"{"result":{"list":[]}}"# }
+            return #"{"result":{"list":[{"vod_id":"r","vod_name":"新推荐"}]}}"#
+        }
+        for _ in 0..<2 { _ = try await collect(site.engine.home(site.uid, force: true)) }
+        _ = try await collect(site.engine.category(site.uid, "1", 1))
+        LocalJarAuthorization.setAllowed(false, for: site.repo.id, config: site.repo.config)
+        let denied = await failure { _ = try await self.collect(site.engine.category(site.uid, "1", 1)) }
+        XCTAssertTrue(denied.contains("允许"), denied)
+        LocalJarAuthorization.setAllowed(true, for: site.repo.id, config: site.repo.config)
+        let hit = try await collect(site.engine.category(site.uid, "1", 1))
+        XCTAssertEqual(hit.first?.value.items.map(\.title), ["旧分类"])
+        XCTAssertEqual(categories.value, 1)
+        let hub = TVBoxHubModel(engine: site.engine)
+        let pane = hub.site(site.uid, "stamp")
+        JarQuarkSession.invalidate(site.repo.id)
+        XCTAssertFalse(pane === hub.site(site.uid, "stamp"))
+        XCTAssertNil(site.engine.knownHome(site.uid))
+        let cached = await site.engine.cachedJarCategory(site.uid, "1", [:])
+        XCTAssertNil(cached)
+        let home = try await collect(site.engine.home(site.uid, allowFirstCategory: true))
+        XCTAssertEqual(home.last?.value.items.map(\.title), ["新推荐"])
+        XCTAssertEqual(categories.value, 1)
+        let page = try await collect(site.engine.category(site.uid, "1", 1))
+        XCTAssertEqual(page.first?.value.items.map(\.title), ["新分类"])
+        XCTAssertEqual(categories.value, 2)
+    }
+
+    func testSplitJarInFlightCategoryDiscardedOnAccountChange() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let started = expectation(description: "Category entered the adapter")
+        let site = try splitJarHome { params in
+            XCTAssertEqual(params["t"] as? String, "1")
+            started.fulfill()
+            _ = gate.wait(timeout: .now() + 5)
+            return #"{"result":{"list":[{"vod_id":"a","vod_name":"迟到的旧分类"}]}}"#
+        }
+        let stream = site.engine.category(site.uid, "1", 1)
+        await fulfillment(of: [started], timeout: 3)
+        JarQuarkSession.invalidate(site.repo.id)
+        gate.signal()
+        do {
+            for try await _ in stream { XCTFail("A late category must never be displayed") }
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertNil(splitJarCache(site.uid, site.repo, "cat|1|"))
+        let cached = await site.engine.cachedJarCategory(site.uid, "1", [:])
+        XCTAssertNil(cached)
+    }
+
     @MainActor func testLocalJarCatalogAndFirstCategoryThroughEngine() async throws {
         let id = UUID().uuidString
         let c = try config(#"{"spider":"clan://localhost/offline.jar","sites":[{"key":"a","name":"离线站","type":3,"api":"csp_Offline","timeout":3}]}"#, "clan://localhost/cfg.json")

@@ -18,6 +18,95 @@ final class LocalJarTests: XCTestCase {
         try host.spider(site: site, jar: config.spider, repo: source ?? repo, http: http, uid: "u", port: { 9978 })
     }
 
+    func testHomeOverlayPreservesOnlyTheMatchingConverter() {
+        let changed = String(repeating: "a", count: 64)
+        XCTAssertEqual(JarConversionCache.converterHostID(changed, splitMarker: changed),
+                       "59a4a1406fddcc9d8d46a48af52bf4105f8160ae300d4249f63261688f30f087")
+        XCTAssertEqual(JarConversionCache.converterHostID(changed, splitMarker: nil), changed)
+        XCTAssertEqual(JarConversionCache.converterHostID(changed, splitMarker: String(repeating: "b", count: 64)), changed)
+    }
+
+    func testColdVMStartsOnceAlongsideArchiveAndNeverOnGrantAlone() throws {
+        let entered = DispatchSemaphore(value: 0), downloading = DispatchSemaphore(value: 0)
+        let boot = expectation(description: "One process-wide launch")
+        boot.assertForOverFulfill = true
+        let ready = DispatchSemaphore(value: 0)
+        let startup = JarVMStartup {
+            boot.fulfill()
+            XCTAssertFalse(Thread.isMainThread)
+            XCTAssertGreaterThanOrEqual(Thread.current.stackSize, 8 << 20)
+            entered.signal()
+            XCTAssertEqual(downloading.wait(timeout: .now() + 3), .success)
+            ready.signal()
+            return true
+        }
+        let host = LocalJarHost(directory: directory, startup: startup) { _ in
+            XCTAssertEqual(ready.wait(timeout: .now()), .success)
+            return #"{"result":{}}"#
+        }
+        let http = JarFixture.Stub { _ in
+            downloading.signal()
+            XCTAssertEqual(entered.wait(timeout: .now() + 3), .success)
+            startup.begin()
+            return JarFixture.jar()
+        }
+        XCTAssertThrowsError(try make(host, http))
+        LocalJarAuthorization.setAllowed(true, for: id, config: config)
+        let spider = try make(host, http)
+        XCTAssertTrue(startup.isIdle)
+        try spider.start(ext: "")
+        startup.begin()
+        try startup.wait(check: {})
+        wait(for: [boot], timeout: 2)
+        XCTAssertEqual(http.requests.count, 1)
+    }
+
+    func testWarmupRunsNoSiteAndCancelledWaiterLeavesVMForNextRequest() throws {
+        let release = DispatchSemaphore(value: 0)
+        let startup = JarVMStartup { release.wait(timeout: .now() + 3) == .success }
+        let http = JarFixture.Stub { _ in JarFixture.jar() }
+        var calls = 0
+        let host = LocalJarHost(directory: directory, startup: startup) { _ in
+            calls += 1
+            return #"{"result":{}}"#
+        }
+        LocalJarAuthorization.setAllowed(true, for: id, config: config)
+        startup.begin()
+        XCTAssertTrue(http.requests.isEmpty)
+        var checks = 0
+        XCTAssertThrowsError(try startup.wait {
+            checks += 1
+            if checks > 1 { throw CancellationError() }
+        }) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(calls, 0)
+        release.signal()
+        try make(host, http).start(ext: "")
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testFailedVMAndRevokedGrantNeverEnterPlugin() throws {
+        for revoked in [false, true] {
+            let attempted = expectation(description: "No JVM retry")
+            attempted.assertForOverFulfill = true
+            let startup = JarVMStartup {
+                attempted.fulfill()
+                return revoked
+            }
+            let host = LocalJarHost(directory: directory.appendingPathComponent(UUID().uuidString), startup: startup) { _ in
+                XCTFail("Plugin entered")
+                return ""
+            }
+            LocalJarAuthorization.setAllowed(true, for: id, config: config)
+            let http = JarFixture.Stub { [self] _ in
+                if revoked { LocalJarAuthorization.setAllowed(false, for: id, config: config) }
+                return JarFixture.jar()
+            }
+            XCTAssertThrowsError(try make(host, http).start(ext: ""))
+            if !revoked { XCTAssertThrowsError(try make(host, http).start(ext: "")) }
+            wait(for: [attempted], timeout: 2)
+        }
+    }
+
     func testGrantRequiredBeforeDownloadingAndCheckedAgainForEveryCall() throws {
         var count = 0
         let host = LocalJarHost(directory: directory) { _ in count += 1; return #"{"result":{}}"# }
@@ -109,7 +198,8 @@ final class LocalJarTests: XCTestCase {
             jar = URL(fileURLWithPath: input.string("jar")).deletingPathExtension().lastPathComponent
             let params = try XCTUnwrap(input.optJSONObject("params"))
             if params.has("_warm") { return #"{"result":{}}"# }
-            XCTAssertEqual(params.keys, ["ids"], "Should not poll or play")
+            XCTAssertEqual(Set(params.keys), ["ids", "_detailRevision"], "Should not poll or play")
+            XCTAssertEqual(params.string("_detailRevision"), String(JarQuarkSession.revision(for: self.id)))
             if params.string("ids") == "fail" { return #"{"error":"failed"}"# }
             return #"{"result":{"list":[{"vod_play_from":"夸克","vod_play_url":"第一集$abc"}]}}"#
         }
@@ -135,6 +225,39 @@ final class LocalJarTests: XCTestCase {
         LocalJarAuthorization.setAllowed(false, for: id, config: config)
         XCTAssertThrowsError(try spider.preparePlaybackIfNeeded(detail: "d"))
         XCTAssertThrowsError(try spider.prepareIfEvicted())
+    }
+
+    func testOnlyClearlyDirectMediaSkipsActivityAndAlwaysCallsPlayer() throws {
+        LocalJarAuthorization.setAllowed(true, for: id, config: config)
+        var polls = 0, plays = 0
+        let host = LocalJarHost(directory: directory, prepareActivity: true) { raw in
+            let params = try XCTUnwrap(LenientJson.objectOrNull(raw)?.optJSONObject("params"))
+            if params.has("_warm") { return #"{"result":{}}"# }
+            if params.has("spiderUI") {
+                polls += 1
+                return #"{"result":{"ui":{},"notices":[]}}"#
+            }
+            XCTAssertTrue(params.has("play"))
+            XCTAssertEqual(params["_direct"] as? Bool, plays == 0 ? true : nil)
+            XCTAssertEqual(params["_detailRevision"] as? String,
+                           plays == 0 ? String(JarQuarkSession.revision(for: self.id)) : nil)
+            plays += 1
+            return #"{"result":{"url":"https://example.invalid/resolved.mp4","parse":0}}"#
+        }
+        let spider = try XCTUnwrap(make(host, JarFixture.Stub { _ in JarFixture.jar() }) as? LocalJarSpider)
+        try spider.start(ext: "")
+        let video = "https://cdn.example/film.M3U8?sign=a"
+        let result = try spider.play(flag: "直连1", id: video, detail: "a")
+        XCTAssertTrue(result.contains("resolved.mp4"))
+        XCTAssertEqual(polls, 0)
+        let uncertain = [("夸克", video), ("未知", video), ("直连", "opaque"), ("网盘直连", video),
+                         ("直连", "https://cdn.example/page?file=a.mp4"), ("直连", "https://pan.quark.cn/a.mp4")]
+        for (index, item) in uncertain.enumerated() {
+            host.forgetWarmth()
+            _ = try spider.play(flag: item.0, id: item.1, detail: "a")
+            XCTAssertEqual(polls, index + 1)
+        }
+        XCTAssertEqual(plays, uncertain.count + 1)
     }
 
     func testFailedEarlyPollRetriesOnPlayAndOnlyReusesSuccessfulActivity() throws {
@@ -341,5 +464,132 @@ final class LocalJarTests: XCTestCase {
         wait(for: [done], timeout: 2)
         spider.resume()
         XCTAssertEqual(try spider.detailContent(ids: ["1"]), "ok")
+    }
+}
+
+extension LocalJarTests {
+    private static let noEndpoint = #"{"errorCode":"plugin_crash","error":"java.lang.IllegalArgumentException: Expected URL scheme 'http' or 'https' but no scheme was found for secret..."}"#
+    private static let page = #"{"result":{"list":[{"vod_id":"1","vod_name":"test"}]}}"#
+
+    func testBrokenEndpointReopensOnlyOneSourceAndPinsPlayingProxy() throws {
+        LocalJarAuthorization.setAllowed(true, for: id, config: config)
+        var sessions = [String: String](), calls = [String]()
+        var repaired: String?
+        var runtime: String?
+        let host = LocalJarHost(directory: directory, splitHome: true) { text in
+            let input = try XCTUnwrap(LenientJson.objectOrNull(text))
+            let params = try XCTUnwrap(input.optJSONObject("params"))
+            let key = input.string("key"), session = input.string("session")
+            if runtime == nil { runtime = input.string("runtime") }
+            XCTAssertEqual(input.string("runtime"), runtime)
+            if params.has("_warm") { sessions[key] = session; return #"{"result":{}}"# }
+            if key == "other" {
+                XCTAssertEqual(session, sessions[key])
+                return Self.page
+            }
+            if params.has("play") { return #"{"result":{"url":"proxy://do=live","parse":0}}"# }
+            if params.has("proxy") {
+                XCTAssertEqual(session, sessions[key])
+                return #"{"result":{"status":200,"type":"video/mp2t","body":"AQI="}}"#
+            }
+            if params.has("_homeOnly") {
+                XCTAssertNotEqual(session, sessions[key])
+                repaired = session
+                calls.append("reopen")
+                return Self.page
+            }
+            XCTAssertTrue(params.has("ids"))
+            if session == sessions[key] { calls.append("broken"); return Self.noEndpoint }
+            XCTAssertEqual(session, repaired)
+            calls.append(params.string("ids"))
+            return Self.page
+        }
+        let http = JarFixture.Stub { _ in JarFixture.jar() }
+        let main = try make(host, http)
+        let other = TVBoxSite(key: "other", name: "other", type: 3, api: site.api, ext: site.ext)
+        let sibling = try host.spider(site: other, jar: config.spider, repo: repo, http: http, uid: "sibling", port: { 9978 })
+        try main.start(ext: "")
+        try sibling.start(ext: "")
+        _ = try main.playerContent(flag: "default", id: "1", vipFlags: [])
+        _ = try main.detailContent(ids: ["episode"])
+        _ = try main.detailContent(ids: ["next"])
+        _ = try sibling.detailContent(ids: ["other"])
+        XCTAssertNotNil(try main.proxyLocal(["do": "live"]))
+        XCTAssertEqual(calls, ["broken", "reopen", "episode", "next"])
+        XCTAssertEqual(http.requests.count, 1)
+    }
+
+    func testRepeatedFailureStopsDuringCooldownAndThenRecovers() throws {
+        LocalJarAuthorization.setAllowed(true, for: id, config: config)
+        var time = 0.0, calls = [String]()
+        let host = LocalJarHost(directory: directory, splitHome: true) { text in
+            let input = try XCTUnwrap(LenientJson.objectOrNull(text))
+            let p = try XCTUnwrap(input.optJSONObject("params"))
+            if p.has("_warm") { return #"{"result":{}}"# }
+            if p.has("_homeOnly") { calls.append("home"); return Self.page }
+            calls.append("detail")
+            return calls.count <= 3 ? Self.noEndpoint : Self.page
+        }
+        let spider = try LocalJarSpider(host, repo, site, config.spider, JarFixture.Stub { _ in JarFixture.jar() },
+                                        "u", { 9978 }, now: { time })
+        try spider.start(ext: "")
+        XCTAssertThrowsError(try spider.detailContent(ids: ["bad"])) { error in
+            XCTAssertEqual(error as? TVBoxError, LocalJarHost.missingEndpoint)
+            XCTAssertFalse(error.localizedDescription.contains("secret"))
+        }
+        for i in 0..<25 { XCTAssertThrowsError(try spider.detailContent(ids: [String(i)])) }
+        XCTAssertEqual(calls, ["detail", "home", "detail"])
+        time = 13
+        _ = try spider.detailContent(ids: ["next"])
+        XCTAssertEqual(calls.count, 4)
+    }
+
+    func testHomeRetriesOnceButDenialsLoginCancellationAndPlaybackDoNotReplay() throws {
+        LocalJarAuthorization.setAllowed(true, for: id, config: config)
+        var calls = 0, reply = Self.noEndpoint
+        let host = LocalJarHost(directory: directory, splitHome: true) { _ in
+            calls += 1
+            return calls == 1 || calls == 3 ? Self.page : reply
+        }
+        let spider = try make(host, JarFixture.Stub { _ in JarFixture.jar() })
+        try spider.start(ext: "")
+        _ = try spider.homeContent(filter: true)
+        XCTAssertEqual(calls, 3)
+        XCTAssertThrowsError(try spider.playerContent(flag: "line", id: "1", vipFlags: []))
+        XCTAssertThrowsError(try spider.action("login"))
+        XCTAssertEqual(calls, 5)
+        for denial in [#"{"errorCode":"source_http","status":403,"error":"HTTP 403"}"#,
+                       #"{"errorCode":"cloud_login_required"}"#, #"{"errorCode":"cancelled"}"#,
+                       #"{"errorCode":"source_timeout"}"#, #"{"errorCode":"source_empty"}"#] {
+            reply = denial
+            let before = calls
+            XCTAssertThrowsError(try spider.detailContent(ids: ["1"]))
+            XCTAssertEqual(calls, before + 1)
+        }
+    }
+}
+
+extension LocalJarTests {
+    func testRecoveryUsesOriginalDeadlineAndCannotReplayAfterRevocation() throws {
+        for revoke in [false, true] {
+            LocalJarAuthorization.setAllowed(true, for: id, config: config)
+            var time = 0.0, calls = 0
+            let host = LocalJarHost(directory: directory, splitHome: true) { text in
+                calls += 1
+                if calls == 1 { return Self.page }
+                if calls == 2 { time += 1; return Self.noEndpoint }
+                XCTAssertEqual(calls, 3)
+                let input = try XCTUnwrap(LenientJson.objectOrNull(text))
+                XCTAssertEqual(J.int(input["deadline"]), LocalJarOperation.request.seconds(self.site) - 1)
+                if revoke { LocalJarAuthorization.setAllowed(false, for: self.id, config: self.config) }
+                else { time += 30 }
+                return Self.page
+            }
+            let spider = try LocalJarSpider(host, repo, site, config.spider, JarFixture.Stub { _ in JarFixture.jar() },
+                                            "u", { 9978 }, now: { time })
+            try spider.start(ext: "")
+            XCTAssertThrowsError(try spider.detailContent(ids: ["test"]))
+            XCTAssertEqual(calls, 3)
+        }
     }
 }

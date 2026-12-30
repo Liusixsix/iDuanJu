@@ -22,10 +22,10 @@ final class JarQuarkSessionTests: XCTestCase {
         watch.poll()
         watch.poll()
         XCTAssertEqual(events.count, 2)
-        XCTAssertEqual(events.last, .quarkConfirmed)
+        XCTAssertEqual(events.last, .confirmed(.quark))
         try write(["signedIn": true, "quarkCookie": "mock", "quarkServiceTicket": "mock"], at: dir)
         watch.requestFinished()
-        XCTAssertEqual(Array(events.suffix(3)), [.quarkConfirmed, .quarkReady, .ended])
+        XCTAssertEqual(Array(events.suffix(3)), [.confirmed(.quark), .ready(.quark), .ended])
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("login-prompt.json").path))
         XCTAssertEqual(watch.remainingMs, 0)
     }
@@ -37,7 +37,7 @@ final class JarQuarkSessionTests: XCTestCase {
             var json: [String: Any] = ["drive":"quark", "signedIn":true, "time":Int64(now.timeIntervalSince1970 * 1000)]
             json.merge(extra) { $1 }
             let bytes = try JSONSerialization.data(withJSONObject: json)
-            XCTAssertEqual(JarLoginPrompt.decode(bytes, since: now.addingTimeInterval(-1), now: now), .confirmed)
+            XCTAssertEqual(JarLoginPrompt.decode(bytes, since: now.addingTimeInterval(-1), now: now), .confirmed(.quark))
             XCTAssertNil(JarLoginPrompt.decode(bytes, since: now.addingTimeInterval(1), now: now))
         }
     }

@@ -9,6 +9,7 @@ struct TVBoxHubView: View {
     @State private var picking = false
     @State private var asking: TVBoxRepo?
     @State private var authorizing: TVBoxRepo?
+    @State private var authorizationSite: TVBoxSiteRef?
 
     /// What the page is about, derived once per update.
     private struct Subject {
@@ -58,15 +59,17 @@ struct TVBoxHubView: View {
             .sheet(isPresented: $picking) { if let repo = s.repo { picker(repo, s) } }
             .sheet(item: $hub.jarSettings) { JarSettingsView(panel: $0) }
             .tvboxTrustDialog($asking)
-            .tvboxJarDialog($authorizing)
+            .tvboxJarDialog($authorizing, site: authorizationSite) { shown, target in
+                let current = Subject(store, hub: hub, adult: gate.unlocked)
+                hub.authorizeAndPick(target, shown: shown, current: current.repo, selected: current.site) {
+                    store.setJarAllowed(shown, true)
+                    return store.activeRepo
+                }
+            }
             .dsDialog("提示", isPresented: Binding(get: { hub.message != nil }, set: { if !$0 { hub.message = nil } }), message: hub.message) {
                 [.primary("知道了", disabled: { false }, {})]
             }
-            .compatOnChange(of: s.stamp) {
-                hub.jarSettings = nil
-                hub.pickedJarStamp = nil
-                hub.search.clear()
-            }
+            .compatOnChange(of: s.stamp) { stamp in hub.configChanged(to: stamp) }
             .task(id: "\(s.repo?.id ?? "")|\(s.sites.isEmpty)|\(s.lives.isEmpty)") {
                 if s.sites.isEmpty && !s.lives.isEmpty { hub.mode = .live } else if s.lives.isEmpty && !s.sites.isEmpty { hub.mode = .vod }
             }
@@ -162,8 +165,11 @@ struct TVBoxHubView: View {
     }
 
     private func requestAccess(_ repo: TVBoxRepo) {
-        if repo.trusted { authorizing = repo }
-        else { asking = repo }
+        guard repo.trusted else { asking = repo; return }
+        // Freeze the site shown in this dialog. A refresh can change it before confirmation.
+        let current = Subject(store, hub: hub, adult: gate.unlocked)
+        authorizationSite = hub.jarTarget(current.site)
+        authorizing = repo
     }
 
     // MARK: Content

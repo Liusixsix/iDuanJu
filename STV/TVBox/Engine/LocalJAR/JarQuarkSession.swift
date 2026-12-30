@@ -19,8 +19,21 @@ enum JarQuarkSession {
         lock.unlock()
     }
 
-    static func invalidate(_ repoID: String) {
+    // A process-local revision guards running tasks. A separate opaque generation
+    // prevents a previous account's disk pages from resurfacing after relaunch.
+    private static func cacheKey(_ repoID: String) -> String {
+        "tvbox.quark.pages." + LocalJarAuthorization.digest(repoID)
+    }
+
+    static func browseStamp(_ repoID: String) -> (revision: UInt64, generation: String) {
         lock.lock()
+        defer { lock.unlock() }
+        return (revisions[repoID, default: 0], UserDefaults.standard.string(forKey: cacheKey(repoID)) ?? "")
+    }
+
+    static func invalidate(_ repoID: String, accountChanged: Bool = true) {
+        lock.lock()
+        if accountChanged { UserDefaults.standard.set(UUID().uuidString, forKey: cacheKey(repoID)) }
         revisions[repoID, default: 0] &+= 1
         let previous = catalog.removeValue(forKey: repoID)
         lock.unlock()

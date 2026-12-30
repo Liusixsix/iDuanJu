@@ -6,7 +6,7 @@ import ImageIO
 final class JarSettingsTests: XCTestCase {
     private let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 
-    private func qrPage(_ payload: String, notices: [String] = []) throws -> String {
+    private func qrPage(_ payload: String, notices: [String] = [], buttons: [[String: Any]] = []) throws -> String {
         let generator = CIFilter.qrCodeGenerator()
         generator.message = Data(payload.utf8)
         let code = try XCTUnwrap(generator.outputImage).transformed(by: .init(scaleX: 6, y: 6))
@@ -18,21 +18,123 @@ final class JarSettingsTests: XCTestCase {
         CGImageDestinationAddImage(destination, image, nil)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
         let node = ["type": "image", "image": (png as Data).base64EncodedString()]
-        let window: [String: Any] = ["id": 2, "title": "请扫码", "root": node]
+        let window: [String: Any] = ["id": 2, "title": "请扫码", "root": node, "buttons": buttons]
         return RT.json(["ui": ["windows": [window]], "notices": notices])
     }
 
     func testLoginSignalsOnlyComeFromExplicitNotifications() {
-        XCTAssertEqual(JarSettingsLogin.signal("夸克网盘登录成功！"), .success)
-        XCTAssertEqual(JarSettingsLogin.signal("登陆成功"), .success)
-        XCTAssertEqual(JarSettingsLogin.signal("登录失败，请重试"), .failed)
-        XCTAssertEqual(JarSettingsLogin.signal("二维码已失效"), .expired)
-        XCTAssertEqual(JarSettingsLogin.signal("扫码成功，请确认"), .confirming)
-        for text in ["已登录＋启用中", "扫码后登录成功", "登录成功后请关闭此页", "UC登录成功", "已完成"] {
+        XCTAssertEqual(JarSettingsLogin.signal("夸克网盘登录成功！")?.drive, .quark)
+        for alias in ["夸父", "夸父网盘", "夸父云盘", "Quark网盘", "Quark云盘"] {
+            XCTAssertEqual(JarSettingsLogin.signal(alias + "登录成功")?.drive, .quark)
+            XCTAssertEqual(JarLoginPrompt.Drive.menu("登录" + alias), .quark)
+        }
+        XCTAssertEqual(JarSettingsLogin.signal("登陆成功")?.state, .success)
+        XCTAssertEqual(JarSettingsLogin.signal("登录失败，请重试")?.state, .failed)
+        XCTAssertEqual(JarSettingsLogin.signal("二维码已失效")?.state, .expired)
+        XCTAssertEqual(JarSettingsLogin.signal("扫码成功，请确认")?.state, .confirming)
+        for text in ["已登录＋启用中", "扫码后登录成功", "登录成功后请关闭此页", "其他网盘登录成功", "已完成"] {
             XCTAssertNil(JarSettingsLogin.signal(text))
         }
         let header = JarSettingsPage(#"{"ui":{"windows":[{"id":2,"title":"登陆成功"}]}}"#)
-        XCTAssertNil(header.signal)
+        XCTAssertNil(header.signal(for: .quark, verifiedCode: true))
+        let mixed = JarSettingsPage(#"{"notices":["UC登录成功","登录成功"]}"#)
+        XCTAssertNil(mixed.signal(for: .quark, verifiedCode: true))
+        XCTAssertEqual(mixed.signal(for: .uc, verifiedCode: true), .success)
+        let error = JarSettingsPage(#"{"error":"token=hidden","notices":["UC登录成功"]}"#)
+        XCTAssertNil(error.signal(for: .uc, verifiedCode: true))
+    }
+
+    @MainActor func testLoginMenusOnlyAcceptTheSelectedProviderAndDoNotClaimPersistence() async {
+        let providers: [(JarLoginPrompt.Drive, String)] = [
+            (.quark, "夸克"), (.uc, "UC"), (.baidu, "百度网盘"), (.aliyun, "阿里云盘"), (.pan115, "115网盘")
+        ]
+        for (drive, label) in providers {
+            let menu = RT.json(["ui": ["windows": [["id": 1, "items": [["text": label]]]]]])
+            var reply = #"{"notices":["登录成功"],"ui":{"windows":[]}}"#
+            var callbacks = 0
+            let panel = JarSettingsPanel("测试", loginMenu: true, onSignedIn: { callbacks += 1 }) { _ in reply }
+            await panel.load { menu }
+            await panel.update(.item(1, 0))
+            XCTAssertEqual(panel.drive, drive)
+            XCTAssertEqual(panel.login, .waiting)
+            for (other, name) in providers where other != drive {
+                reply = RT.json(["notices": [name + "登录成功"], "ui": ["windows": []]])
+                await panel.update(.poll)
+                XCTAssertEqual(panel.login, .waiting)
+            }
+            XCTAssertEqual(callbacks, 0)
+            reply = RT.json(["notices": [label + "：授权成功！"], "ui": ["windows": []]])
+            await panel.update(.poll)
+            XCTAssertEqual(panel.login, .success)
+            XCTAssertTrue(JarSettingsLogin.success.text(for: drive).contains(drive.title))
+            XCTAssertFalse(JarSettingsLogin.success.text(for: drive).contains("保存"))
+            await panel.update(.poll)
+            XCTAssertEqual(callbacks, 1)
+            await panel.close()
+        }
+    }
+
+    @MainActor func testDirectUCCodeRequiresSubsequentConfirmationAndIgnoresAnotherProvider() async throws {
+        let payload = "https://su.uc.cn/1_n0ZCv?token=fixture&client_id=381"
+        let qr = try qrPage(payload, notices: ["登陆成功"])
+        var reply = #"{"notices":["夸克扫码成功","夸克登录成功"],"ui":{"windows":[]}}"#
+        var callbacks = 0
+        let panel = JarSettingsPanel("测试", loginMenu: true, onSignedIn: { callbacks += 1 }) { _ in reply }
+        await panel.load { qr }
+        XCTAssertEqual(panel.drive, .uc)
+        XCTAssertEqual(panel.login, .scan)
+        XCTAssertEqual(panel.verified?.absoluteString, payload)
+        await panel.update(.poll)
+        XCTAssertEqual(callbacks, 0)
+        reply = #"{"notices":["扫码成功"],"ui":{"windows":[]}}"#
+        await panel.update(.poll)
+        XCTAssertNil(panel.verified)
+        reply = #"{"notices":["登陆成功"],"ui":{"windows":[]}}"#
+        await panel.update(.poll)
+        XCTAssertEqual(panel.login, .success)
+        XCTAssertEqual(callbacks, 1)
+        await panel.close()
+    }
+
+    @MainActor func test115RetryKeepsProviderAndCancelRetiresCode() async throws {
+        let first = try qrPage("https://115.com/scan/dg-0123456789abcdef0123456789abcdef",
+                               buttons: [["id": 5, "text": "刷新二维码"]])
+        let fresh = try qrPage("https://115.com/scan/dg-abcdef0123456789abcdef0123456789",
+                               buttons: [["id": 6, "text": "取消"]])
+        var frames = [first, first, fresh, fresh]
+        var events: [String] = []
+        let panel = JarSettingsPanel("测试", loginMenu: true, onSignedIn: { XCTFail("取消不应确认登录") }) { event in
+            events.append(event["kind"] as? String ?? "")
+            return frames.isEmpty ? "{}" : frames.removeFirst()
+        }
+        await panel.load { #"{"ui":{"windows":[{"id":8,"items":[{"text":"115网盘"}]}]}}"# }
+        await panel.update(.item(8, 0))
+        XCTAssertEqual(panel.login, .scan)
+        XCTAssertEqual(panel.verified?.host, "115.com")
+        await panel.update(.click(2, 5))
+        XCTAssertEqual(panel.drive, .pan115)
+        XCTAssertEqual(panel.login, .waiting)
+        XCTAssertFalse(panel.page.hasImage)
+        await panel.update(.poll)
+        XCTAssertEqual(panel.login, .scan)
+        await panel.update(.click(2, 6))
+        XCTAssertNil(panel.drive)
+        XCTAssertNil(panel.login)
+        XCTAssertNil(panel.verified)
+        XCTAssertFalse(panel.page.hasImage)
+        XCTAssertEqual(events, ["item", "click", "poll", "click"])
+        await panel.close()
+    }
+
+    @MainActor func testUnknownSettingsImageHasNoHandoffOrLoginCallback() async throws {
+        let unknown = try qrPage("https://su.uc.cn.example/1_n0ZCv?token=fixture&client_id=381", notices: ["UC登录成功"])
+        let panel = JarSettingsPanel("测试", loginMenu: true, onSignedIn: { XCTFail("未知图片不能确认登录") }) { _ in "{}" }
+        await panel.load { unknown }
+        XCTAssertTrue(panel.page.hasImage)
+        XCTAssertNil(panel.drive)
+        XCTAssertNil(panel.login)
+        XCTAssertNil(panel.verified)
+        await panel.close()
     }
 
     @MainActor func testConfirmationSurvivesRepeatedScanNoticesAndEmptyFrames() async throws {
@@ -42,7 +144,7 @@ final class JarSettingsTests: XCTestCase {
         var frames = [qr, #"{"notices":["扫码成功"],"ui":{"windows":[]}}"#, empty, confirmed, qr, empty, confirmed]
         var callbacks = 0
         var events: [String] = []
-        let panel = JarSettingsPanel("测试", loginMenu: true, onQuarkSignedIn: { callbacks += 1 }) { event in
+        let panel = JarSettingsPanel("测试", loginMenu: true, onSignedIn: { callbacks += 1 }) { event in
             events.append(event["kind"] as? String ?? "")
             return frames.isEmpty ? empty : frames.removeFirst()
         }
@@ -70,14 +172,22 @@ final class JarSettingsTests: XCTestCase {
         let other = try qrPage("https://su.uc.cn/1_n0ZCv?token=fixture&client_id=381", notices: ["登陆成功"])
         let quark = try qrPage("https://su.quark.cn/4_eMHBJ?token=fixture&client_id=532")
         let expired = #"{"notices":["二维码已过期"],"ui":{"windows":[]}}"#
-        var frames = [quark, expired, quark]
-        let panel = JarSettingsPanel("测试", loginMenu: true, onQuarkSignedIn: { XCTFail("错误确认账号") }) { _ in
+        let staleSuccess = #"{"notices":["登录成功"],"ui":{"windows":[]}}"#
+        var frames = [other, quark, other, staleSuccess, quark, expired, quark]
+        let panel = JarSettingsPanel("测试", loginMenu: true, onSignedIn: { XCTFail("错误确认账号") }) { _ in
             frames.isEmpty ? "{}" : frames.removeFirst()
         }
-        await panel.load { other }
-        XCTAssertNil(panel.login)
-        XCTAssertTrue(panel.page.hasImage)
+        await panel.load { #"{"ui":{"windows":[{"id":8,"items":[{"text":"夸克"}]}]}}"# }
+        await panel.update(.item(8, 0))
+        XCTAssertEqual(panel.drive, .quark)
+        XCTAssertEqual(panel.login, .waiting)
+        XCTAssertFalse(panel.page.hasImage)
         XCTAssertNil(panel.verified)
+        await panel.update(.poll)
+        XCTAssertEqual(panel.login, .scan)
+        await panel.update(.poll)
+        await panel.update(.poll)
+        XCTAssertNotEqual(panel.login, .success)
         await panel.update(.poll)
         XCTAssertEqual(panel.login, .scan)
         await panel.update(.poll)
@@ -102,6 +212,9 @@ final class JarSettingsTests: XCTestCase {
         await panel.followChanges(panel.revision) { _ in }
         XCTAssertEqual(panel.login, .timeout)
         reply = #"{"notices":["登录成功"],"ui":{"windows":[]}}"#
+        await panel.update(.poll)
+        XCTAssertEqual(panel.login, .timeout)
+        reply = #"{"notices":["夸克登录成功"],"ui":{"windows":[]}}"#
         await panel.update(.poll)
         XCTAssertEqual(panel.login, .success)
         XCTAssertEqual(taps, 1)
@@ -148,7 +261,7 @@ final class JarSettingsTests: XCTestCase {
         let empty = #"{"ui":{"windows":[]}}"#
         let heading = #"{"ui":{"windows":[{"id":3,"title":"已登录＋启用中"}]}}"#
         var frames = [empty, empty, first, heading, fresh, first]
-        let panel = JarSettingsPanel("测试", loginMenu: true, onQuarkSignedIn: { XCTFail("未收到明确确认") }) { _ in
+        let panel = JarSettingsPanel("测试", loginMenu: true, onSignedIn: { XCTFail("未收到明确确认") }) { _ in
             frames.isEmpty ? "{}" : frames.removeFirst()
         }
         await panel.load { first }
@@ -273,9 +386,9 @@ final class JarSettingsTests: XCTestCase {
         let raw = #"{"ui":{"windows":[{"id":1,"title":"已登录＋启用中","buttons":[{"id":8,"text":"取消"}]}]}}"#
         let panel = JarSettingsPanel("我的云盘", loginMenu: true) { _ in raw }
         await panel.load { raw }
-        XCTAssertFalse(panel.showQuarkHint)
+        XCTAssertFalse(panel.showLoginHint)
         await panel.followChanges(panel.revision) { _ in }
-        XCTAssertTrue(panel.showQuarkHint)
+        XCTAssertTrue(panel.showLoginHint)
         XCTAssertNil(panel.login)
         XCTAssertEqual(panel.page.rows.last?.action, .click(1, 8))
         await panel.close()

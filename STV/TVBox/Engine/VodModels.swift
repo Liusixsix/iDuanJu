@@ -179,13 +179,24 @@ enum VodMapper {
     // Match provider labels, not arbitrary substrings of titles or numeric line numbers.
     private static let drive = TVBoxRegex(#"(^|[^\p{L}\p{N}])(优汐|夸父|夸克|阿里|天翼|迅雷|百度|UC|Quark|Aliyun(?:Drive)?|Alipan|PikPak|Xunlei|Baidu|123Pan|115Pan)(?=$|[^\p{L}]|线路|资源|分享|高清|超清|蓝光|原画|(?:智|原|无限)(?:[0-9]+|$))"#, .caseInsensitive)
     private static let direct = TVBoxRegex(#"直连|直链|直播放|(^|[^a-z0-9])(hls|m3u8|mp4|direct)(?![a-z])"#, .caseInsensitive)
+    private static let plainLabel = TVBoxRegex(#"^(?:直连|直链|直播放|direct|hls|m3u8|mp4)(?:[ _-]*[0-9]+)?$"#, .caseInsensitive)
+    private static let interactiveURL = TVBoxRegex(#"quark|aliyundrive|alipan|pan\.|drive\.|115\.com|123pan|xunlei|/proxy|/login|/auth|/share"#, .caseInsensitive)
+
+    /// Stricter than a ranking hint. Never probe the address or bypass playerContent.
+    static func confirmedDirect(flag: String, id: String) -> Bool {
+        guard plainLabel.test(flag), !id.contains("|"), !id.contains("#"), !id.contains("\\"),
+              TVBoxUrl.isVideo(id), let target = TVBoxUrl.target(id),
+              target.user == nil, target.password == nil, target.host.contains("."),
+              !TVBoxNet.isLoopback(id), !TVBoxNet.isPrivateAddress(id), !interactiveURL.test(id) else { return false }
+        return ["mp4", "m3u8", "mkv", "flv", "mpd", "webm", "mov", "m4v"].contains(target.url.pathExtension.lowercased())
+    }
 
     // The smart variant asks for a playable rendition; the original may require
     // a separate download URL. Never change line IDs or the flag passed to Java.
-    private static let quarkSmart = TVBoxRegex(#"(夸父|夸克|quark)[ -]?(智|智能|转码)(?=\d|$|[ -])"#, .caseInsensitive)
+    private static let smart = TVBoxRegex(#"(?:智能|智|转码)(?=\d|$|[ -])"#)
     private static func cloudRank(_ name: String) -> Int {
         guard JarQuark.matches(name) else { return 5 }
-        return quarkSmart.test(name) ? 3 : 4
+        return smart.test(name) ? 3 : 4
     }
 
     private static func jarPriority(_ line: Line) -> Int {
@@ -196,16 +207,43 @@ enum VodMapper {
             return TVBoxUrl.isHttp(url) && TVBoxUrl.isVideo(url)
         }) { return 0 }
         if JarQuark.matches(name) { return cloudRank(name) }
-        if name.contains("网盘") || name.contains("云盘") || drive.test(name) || JarQuark.otherCloudAlias.test(name) { return 5 }
+        if name.contains("网盘") || name.contains("云盘") || drive.test(name) || (name.trimmed != "115" && JarQuark.drive(for: name) != nil) { return 5 }
         return direct.test(name) ? 1 : 2
     }
 
     /// Order the player's existing failover candidates without invoking any of them.
     /// History stores a position in the default line, so only an equivalent episode
     /// sequence can replace it. The player matches other lines by title on failure.
-    private static func jarOrder(_ lines: [Line]) -> [Int] {
+    private static func jarOrder(_ lines: [Line], _ scores: JarLineStats.Scores) -> [Int] {
         let ranks = lines.map(jarPriority)
-        var order = lines.indices.sorted { ranks[$0] == ranks[$1] ? $0 < $1 : ranks[$0] < ranks[$1] }
+        // A successful cloud resolve may still need a scan. Keep the original
+        // cloud boundary, and let untested alternatives beat repeated empty replies.
+        let keys = lines.indices.map { i -> (Int, Int, Int, Int, Int, Int) in
+            let score = scores.isEmpty ? nil : scores[JarLineStats.key(i, lines[i].flag)]
+            let group = ranks[i] >= 3 ? 1 : 0
+            if let score, score.stable {
+                let rate = score.successes * 100 / score.attempts
+                let latency = Int(score.duration * 4 / Double(score.successes))
+                return (group, 0, -rate, latency, ranks[i], i)
+            }
+            return (group, score?.unreliable == true ? 2 : 1, 0, 0, ranks[i], i)
+        }
+        var order = lines.indices.sorted { keys[$0] < keys[$1] }
+        // Preserve the order between providers. For unscored variants of the
+        // same drive, offer the smart stream before the original download.
+        var slots = [JarLoginPrompt.Drive: [Int]]()
+        for (position, index) in order.enumerated() where ranks[index] == 5 && keys[index].1 == 1 {
+            if let provider = JarQuark.drive(for: lines[index].flag) {
+                slots[provider, default: []].append(position)
+            }
+        }
+        for positions in slots.values where positions.count > 1 {
+            let variants = positions.map { order[$0] }
+            let preferred = variants.filter { smart.test(lines[$0].flag) }
+            guard !preferred.isEmpty else { continue }
+            let other = variants.filter { !smart.test(lines[$0].flag) }
+            for (position, index) in zip(positions, preferred + other) { order[position] = index }
+        }
         guard order.first != 0 else { return order }
         let original = lines[0].eps.map { SourceEpisode.key($0.name) }
         let preferred = order.firstIndex { index in
@@ -222,7 +260,17 @@ enum VodMapper {
         return order
     }
 
-    static func detail(_ o: JSONObject, _ uid: String, _ id: String, _ site: TVBoxSite, _ fix: (String) -> String) throws -> HGSeriesDetail {
+    // JARs can supply thousands of opaque episode IDs. Quote the flag once per
+    // line, then copy ordinary IDs byte-for-byte, retaining the same JSON wire format.
+    private static func jarMedia(_ prefix: String, _ id: String) -> String {
+        if id.utf8.contains(where: { $0 < 0x20 || $0 == 0x22 || $0 == 0x5c }) {
+            return prefix + JSONObject.quote(id) + "}"
+        }
+        return prefix + "\"" + id + "\"}"
+    }
+
+    static func detail(_ o: JSONObject, _ uid: String, _ id: String, _ site: TVBoxSite,
+                       scores: JarLineStats.Scores = [:], _ fix: (String) -> String) throws -> HGSeriesDetail {
         guard let v = J.arr(o["list"]).first as? JSONObject else {
             if site.kind == .jar {
                 throw LocalJarHost.sourceFailure(o, site: site.name, stage: "详情", fallback: "没有返回影片详情，请更换站点")
@@ -241,11 +289,13 @@ enum VodMapper {
         let all = lines(v.string("vod_play_from"), v.string("vod_play_url"))
         if all.isEmpty { throw TVBoxError("站点没有给出播放列表") }
         // The server's original line index remains the identity used by history and manual picks.
-        let order = site.kind == .jar && all.count > 1 ? jarOrder(all) : Array(all.indices)
+        let order = site.kind == .jar && all.count > 1 ? jarOrder(all, scores) : Array(all.indices)
         let play = order.map { li in
             let l = all[li]
+            let prefix = site.kind == .jar ? "{\"f\":" + JSONObject.quote(l.flag) + ",\"id\":" : nil
             return HGPlayLine(id: String(li), name: l.flag, episodes: l.eps.enumerated().map { i, e in
-                HGEpisode(ep: i + 1, vid: TVBoxId.episode(id, li, i), duration: 0, title: e.name, page: l.flag, media: JSONObject().put("f", l.flag).put("id", e.play).toString())
+                let media = prefix.map { jarMedia($0, e.play) } ?? JSONObject().put("f", l.flag).put("id", e.play).toString()
+                return HGEpisode(ep: i + 1, vid: TVBoxId.episode(id, li, i), duration: 0, title: e.name, page: l.flag, media: media)
             })
         }
         func people(_ k: String, _ n: Int) -> [String] {

@@ -47,7 +47,11 @@ final class JarDetailRequests {
                 }
                 let time = now()
                 recent.removeAll { $0.expires <= time || $0.key.revision != key.revision }
-                if let hit = recent.first(where: { $0.key == key }) {
+                if let index = recent.firstIndex(where: { $0.key == key }) {
+                    // Keep recently reopened films ahead of one-off selections.
+                    // Moving an entry never extends its original expiry.
+                    let hit = recent.remove(at: index)
+                    recent.append(hit)
                     lock.unlock()
                     JarTiming.record(.detailCache, since: start)
                     continuation.resume(returning: hit.detail)

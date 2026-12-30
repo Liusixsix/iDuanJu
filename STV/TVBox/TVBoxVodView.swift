@@ -295,7 +295,8 @@ private struct VodFeedPage: View {
     private struct Turn: Hashable { let feed: ObjectIdentifier; let active: Bool }
 
     var body: some View {
-        VodGrid(cells: feed.cells, loading: feed.loading, error: feed.error, empty: "这里还没有内容", hub: hub, more: { feed.more() }, retry: { feed.retry() }) {
+        VodGrid(cells: feed.cells, loading: feed.loading, error: feed.error, empty: "这里还没有内容", hub: hub,
+                paging: isJar ? .jar(hasMore: feed.canLoadMore) : .eager, more: { feed.more() }, retry: { feed.retry() }) {
             if isJar && feed.loading && feed.cells.isEmpty && feed.error == nil {
                 JarLoadingNotice(hub: hub, title: "正在加载 JAR 站点分类") { feed.retry() }
                     .id(feed.turn)

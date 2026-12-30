@@ -269,6 +269,7 @@ final class TVBoxStore: ObservableObject {
     }
 
     func reloadFromDisk() async {
+        JarConversionCache.scheduler.select(nil)
         pending?.cancel()
         pending = nil
         Self.adultLock.lock()
@@ -285,6 +286,7 @@ final class TVBoxStore: ObservableObject {
     }
 
     private func pushEngine() {
+        JarConversionCache.scheduler.retainOnly(activeRepo.flatMap { $0.jarAllowed ? $0.id : nil })
         let lan = state.allowLan
         Self.rememberAdult(repos.flatMap { r in r.sites.filter(\.site.adult).map(\.uid) })
         Self.engine.setRepos(repos.map { r in
@@ -477,7 +479,7 @@ final class TVBoxStore: ObservableObject {
     }
 
     /// The confirmation can outlive an import or a trust change. Only grant the exact config displayed.
-    func setJarAllowed(_ repo: TVBoxRepo, _ allowed: Bool) {
+    func setJarAllowed(_ repo: TVBoxRepo, _ allowed: Bool, prewarm: Bool = false) {
         guard let i = repos.firstIndex(where: { $0.id == repo.id }),
               repos[i].config == repo.config, repos[i].hasJar else { return }
         if allowed {
@@ -488,10 +490,14 @@ final class TVBoxStore: ObservableObject {
         repos[i].jarAllowed = allowed && LocalJarAuthorization.isAllowed(repo.id, config: repo.config)
         pushEngine()
         Self.engine.restart(repo.id)
+        if prewarm, repos[i].jarAllowed { LocalJarHost.shared.startup?.begin() }
     }
 
     func setEnabled(_ repoId: String, _ uid: String, _ on: Bool) { setAllEnabled(repoId, [uid], on) }
     func setAllEnabled(_ repoId: String, _ uids: [String], _ on: Bool) {
+        if !on, activeRepo?.id == repoId, let last = state.lastSite[repoId], uids.contains(last) {
+            JarConversionCache.scheduler.select(nil)
+        }
         replaceRecord(repoId, push: false) { r in r.disabled = on ? r.disabled.subtracting(uids) : r.disabled.union(uids) }
     }
     func setParse(_ repoId: String, _ name: String) { replaceRecord(repoId, push: true) { $0.parse = name } }
@@ -504,6 +510,21 @@ final class TVBoxStore: ObservableObject {
 
     // Queue explicit picks on the disk writer before the new source starts loading.
     func setLastSite(_ repoId: String, _ uid: String) {
+        // Only a deliberate, currently authorised pick counts. Never record
+        // history restoration, searches, background checks or disabled sites.
+        var pick: JarConversionCache.Pick?
+        if let ref = Self.engine.site(uid), ref.repo.id == repoId, ref.site.kind == .jar,
+           let repo = repos.first(where: { $0.id == repoId }), repo.jarAllowed, repo.enabled(uid) {
+            let source = ref.repo.config.jarOf(ref.site)
+            if (try? LocalJarAuthorization.verify(ref.repo, source: source)) != nil {
+                // Start only the bundled VM while the picker closes. Even a
+                // cached page must still enter the normal checked spider path.
+                if LocalJarHost.isAvailable { LocalJarHost.shared.startup?.begin() }
+                pick = JarConversionCache.Pick(repoID: repoId, source: source, api: ref.site.api)
+                JarConversionCache.recordSelection(repoID: repoId, source: source, api: ref.site.api)
+            }
+        }
+        JarConversionCache.scheduler.select(pick)
         update { $0.lastSite[repoId] = uid }
         flush()
     }

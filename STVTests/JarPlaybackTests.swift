@@ -60,3 +60,93 @@ final class JarPlaybackTests: XCTestCase {
         XCTAssertEqual(direct, normal)
     }
 }
+
+extension JarPlaybackTests {
+    func testOtherDriveVariantsReuseTheMediaResolverWithoutLosingQualityChoices() throws {
+        let entries: [(JarLoginPrompt.Drive, [String])] = [
+            (.uc, ["UC网盘", "UC原2", "优汐无限3", "UCPan"]), (.baidu, ["百度网盘", "嘟嘟智1", "Baidu"]),
+            (.aliyun, ["阿里云盘", "AliyunDrive", "Alipan"]), (.pan115, ["115", "115生活", "115网盘", "115Pan"])
+        ]
+        let handle = root + "/drive/item?part=1"
+        let fixture = RT.json(["url": handle, "parse": 0])
+        let a = "https://cdn.example/a.m3u8", b = "https://cdn.example/b.m3u8"
+        for (drive, names) in entries {
+            for name in names {
+                XCTAssertEqual(JarQuark.drive(for: name), drive)
+                let resolved = try JarPlayback.normalize(fixture, flag: name) { value in
+                    XCTAssertEqual(value, handle)
+                    return a
+                }
+                XCTAssertEqual(resolved, a)
+                let result = try JarPlayback.normalize(RT.json(["url": [a, b, a]]), flag: name) { _ in XCTFail(); return "" }
+                XCTAssertEqual(try PlayerResult.parse(result).urls.map(\.url), [a, b])
+            }
+        }
+        for other in ["1151", "115集", "阿里巴巴", "百度百科", "优汐剧场", "夸父追日", "UCinema", "嘟嘟车"] {
+            XCTAssertNil(JarQuark.drive(for: other))
+            XCTAssertEqual(try JarPlayback.normalize(fixture, flag: other) { _ in XCTFail(); return "" }, fixture)
+        }
+    }
+}
+
+extension JarPlaybackTests {
+    func testOriginalDriveEscapesOnlyRawPathAndQueryUTF8() throws {
+        let signature = "K=a+b%2Fc%3D&K=%2b%2f&empty=&flag&redirect=https%3A%2F%2Fx.invalid%2Fa%3Fa%3D1&n=1&n=2"
+        let inputs = [
+            ("/drive/proxy/夸克/片 01[4K].mp4?name=片&" + signature,
+             "/drive/proxy/%E5%A4%B8%E5%85%8B/%E7%89%87%2001%5B4K%5D.mp4?name=%E7%89%87&" + signature),
+            ("/media?" + signature + "&v=中文+繁%20體", "/media?" + signature + "&v=%E4%B8%AD%E6%96%87+%E7%B9%81%20%E9%AB%94"),
+            ("/drive/a%20b/片%25%ab%ZZ?next=x?y=100%&a=|{}", "/drive/a%20b/%E7%89%87%25%ab%25ZZ?next=x?y=100%25&a=%7C%7B%7D"),
+            ("/media?" + signature, "/media?" + signature),
+            ("/drive/a.mp4?x=%E7%89%87&txt=e\u{301}", "/drive/a.mp4?x=%E7%89%87&txt=e%CC%81")
+        ]
+        for (raw, expected) in inputs {
+            let input = RT.json(["url": root + raw, "parse": 0])
+            var calls = 0
+            let direct = try JarPlayback.normalize(input, flag: "夸父原1") { address in
+                calls += 1
+                XCTAssertEqual(Array(address.utf8), Array((self.root + expected).utf8))
+                XCTAssertEqual(JarPlayback.proxyAddress(address), address)
+                return "result"
+            }
+            XCTAssertEqual(calls, 1)
+            XCTAssertEqual(direct, "result")
+        }
+    }
+
+    func testEscapeDoesNotBroadenLocalMediaScopeOrChangeExternalAddresses() throws {
+        for suffix in ["/drive/片/../x", "/drive/%2f片", "/drive/%2e%2E/片", "/drive/\\x",
+                       "/drive/片%5Cx", "/drive/片#segment", "/media?x=a\r\nb", "/proxy?do=片",
+                       "/drive/" + String(repeating: "片", count: 7_300)] {
+            XCTAssertNil(JarPlayback.proxyAddress(root + suffix))
+        }
+        let ordinary = "https://cdn.example/片.mp4?x=a+b%2B&x=2"
+        for address in [ordinary, root.replacingOccurrences(of: "127.0.0.1", with: "localhost") + "/media?x=片",
+                        "http://127.0.0.1:9978/proxy?do=片"] {
+            let input = RT.json(["url": address, "parse": 0])
+            XCTAssertEqual(try JarPlayback.normalize(input, flag: "夸父原1") { _ in XCTFail(); return "" }, input)
+        }
+    }
+
+    func testDirectMediaNullIsNotAPluginEmptyReplyAndDoesNotSwitchQuality() throws {
+        let raw = #"{"result":null}"#
+        XCTAssertThrowsError(try LocalJarHost.decode(raw)) { error in
+            XCTAssertEqual(error as? TVBoxError, TVBoxError("JAR 站点没有返回结果"))
+        }
+        XCTAssertThrowsError(try LocalJarHost.decode("{}", directMedia: true)) { error in
+            XCTAssertEqual(error as? TVBoxError, TVBoxError("JAR 站点没有返回结果"))
+        }
+        let input = RT.json(["url": ["原画", root + "/drive/片", "备用", root + "/media?a=1"], "parse": 0])
+        var seen = [String]()
+        XCTAssertThrowsError(try JarPlayback.normalize(input, flag: "夸父原1") { address in
+            seen.append(address)
+            return try LocalJarHost.decode(raw, directMedia: true)
+        }) { error in
+            XCTAssertEqual(error as? TVBoxError, JarPlayback.noDirectMedia)
+        }
+        XCTAssertEqual(seen, [root + "/drive/%E7%89%87"])
+        XCTAssertThrowsError(try LocalJarHost.decode(#"{"errorCode":"cancel","result":null}"#, directMedia: true)) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+    }
+}

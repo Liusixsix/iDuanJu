@@ -85,7 +85,8 @@ final class VodFeed: ObservableObject {
 
     func ensure() { if !running, unfinished || (page == 0 && cells.isEmpty) { start(1) } }
     /// Next page; a page that adds nothing ends the list, a failed one waits for 重试.
-    func more() { if page > 0, hasMore, !running, error == nil { start(page + 1) } }
+    var canLoadMore: Bool { page > 0 && hasMore && !running && error == nil }
+    func more() { if canLoadMore { start(page + 1) } }
     /// Left for another list: a script site answers one request at a time, the next list must not wait for this one.
     func leave() {
         guard running else { return }
@@ -118,7 +119,7 @@ final class VodFeed: ObservableObject {
             await barrier?.value
             guard !Task.isCancelled, self?.turn == mine else { return }
             self?.pendingHome = nil
-            let stream = engine.category(uid, key.tid, target, key.extend, force: force)
+            let stream = engine.category(uid, key.tid, target, key.extend, force: force, showsPreview: true)
             do {
                 for try await s in stream { self?.show(s, target, mine) }
                 if !Task.isCancelled { self?.finish(nil, mine) }
@@ -166,12 +167,27 @@ final class SitePane: ObservableObject {
     @Published private(set) var loading = true
     @Published private(set) var error: String?
     /// "" = 推荐.
-    @Published var category = ""
+    @Published var category = "" {
+        didSet {
+            // A manual category tap outranks an optional rail on this serial
+            // spider. Only cancel the home stream, never the selected feed.
+            guard awaitingRecommendations, category != oldValue, !category.isEmpty,
+                  category != previewKey?.tid else { return }
+            awaitingRecommendations = false
+            turn += 1
+            job?.cancel()
+            job = nil
+            if let key = previewKey { feeds.first { $0.key == key }?.feed.leave() }
+            previewKey = nil
+            loading = false
+        }
+    }
     /// Open `vod_tag=folder` entries, innermost last.
     @Published private(set) var folders: [VodItem] = []
     @Published private var picks: [String: [String: String]] = [:]
     private let isJar: Bool
     private var home: VodHome?
+    private var awaitingRecommendations = false
     private var previewKey: FeedKey?
     private var feeds: [(key: FeedKey, feed: VodFeed)] = []
     private var job: Task<Void, Never>?
@@ -195,6 +211,7 @@ final class SitePane: ObservableObject {
         guard isJar else { return }
         engine.discardPendingActivity(uid)
         if loading, let current = job {
+            awaitingRecommendations = false
             turn += 1
             job = nil
             current.cancel()
@@ -220,11 +237,13 @@ final class SitePane: ObservableObject {
 
     private func load(force: Bool) {
         job?.cancel()
+        awaitingRecommendations = false
         turn += 1
         let mine = turn
         loading = true
         error = nil
-        let stream = engine.home(uid, force: force)
+        let allowFirst = isJar && category.isEmpty && cells.isEmpty && folders.isEmpty && picks.isEmpty
+        let stream = engine.home(uid, force: force, allowFirstCategory: allowFirst, showsPreview: true)
         job = Task { [weak self] in
             do {
                 for try await s in stream { await self?.show(s, mine) }
@@ -235,6 +254,7 @@ final class SitePane: ObservableObject {
 
     private func show(_ s: Snapshot<VodHome>, _ mine: Int) async {
         guard mine == turn else { return }
+        awaitingRecommendations = s.awaitingRecommendations
         if let e = s.error { error = e }
         var next = s.value
         // parts a refresh did not get this time stay as they were
@@ -259,6 +279,14 @@ final class SitePane: ObservableObject {
             category = tid
             return
         }
+        if isJar {
+            let needsLogin = s.error.map(TVBoxEngine.isLoginHint) ?? false
+            // An automatic preview may be stale. If the category failed and the rail
+            // recovered, show it unless the user has selected a different list.
+            if let key = previewKey, category == key.tid, folders.isEmpty, picks.isEmpty,
+               needsLogin || !s.value.items.isEmpty { category = "" }
+            if needsLogin, category.isEmpty { return }
+        }
         let valid = category.isEmpty ? !cells.isEmpty : categories.contains { $0.id == category }
         if !valid { category = cells.isEmpty ? categories.first?.id ?? "" : "" }
     }
@@ -269,6 +297,7 @@ final class SitePane: ObservableObject {
         if let key = previewKey, category != key.tid || picked(key.tid) != key.extend || !folders.isEmpty {
             feeds.first { $0.key == key }?.feed.leave()
         }
+        awaitingRecommendations = false
         previewKey = nil
         loading = false
     }
@@ -278,9 +307,7 @@ final class SitePane: ObservableObject {
     func filters(_ tid: String) -> [VodFilter] { home?.filters[tid] ?? [] }
     func picked(_ tid: String) -> [String: String] {
         if let p = picks[tid] { return p }
-        var out: [String: String] = [:]
-        for f in filters(tid) where !f.initial.isEmpty { out[f.key] = f.initial }
-        return out
+        return home?.initialFilters(tid) ?? [:]
     }
     func pick(_ tid: String, _ key: String, _ value: String) {
         var p = picked(tid)
@@ -548,7 +575,7 @@ final class TVBoxHubModel: ObservableObject {
     @Published private(set) var acting = false
     // A saved station is a preference, never a request to launch native code.
     @Published private(set) var pickedSite: String?
-    var pickedJarStamp: String?
+    private(set) var pickedJarStamp: String?
     private let engine: TVBoxEngine
     let search: VodSearch
 
@@ -558,6 +585,30 @@ final class TVBoxHubModel: ObservableObject {
     }
     private var sites: [(key: String, pane: SitePane)] = []
     private var lives: [(key: String, pane: LivePane)] = []
+
+    func configChanged(to stamp: String) {
+        jarSettings = nil
+        // A combined grant and pick already belongs to the new stamp.
+        if pickedJarStamp != stamp { pickedJarStamp = nil }
+        search.clear()
+    }
+
+    func jarTarget(_ site: TVBoxSiteRef?) -> TVBoxSiteRef? {
+        guard mode == .vod, !search.active, site?.site.kind == .jar else { return nil }
+        return site
+    }
+
+    /// The dialog finishes asynchronously. Only the original, still visible
+    /// source can turn this explicit grant into a pick. VodPages owns loading.
+    func authorizeAndPick(_ target: TVBoxSiteRef, shown: TVBoxRepo, current: TVBoxRepo?,
+                          selected: TVBoxSiteRef?, grant: () -> TVBoxRepo?) {
+        guard let current, current.trusted, !current.jarAllowed, current.error == nil,
+              TVBoxStore.stamp(current) == TVBoxStore.stamp(shown), current.config == shown.config,
+              jarTarget(selected) == target, current.enabled(target.uid),
+              let granted = grant(), granted.jarAllowed, granted.id == current.id,
+              granted.config == current.config, granted.record.updatedAt == current.record.updatedAt else { return }
+        pickSite(target.uid, in: granted)
+    }
 
     func pickSite(_ uid: String, in repo: TVBoxRepo) {
         pickedJarStamp = repo.jarAllowed ? TVBoxStore.stamp(repo) : nil
@@ -571,7 +622,10 @@ final class TVBoxHubModel: ObservableObject {
     }
 
     func site(_ uid: String, _ stamp: String) -> SitePane {
-        let key = stamp + "|" + uid
+        var key = stamp + "|" + uid
+        if let ref = engine.site(uid), ref.site.kind == .jar {
+            key += "|" + String(JarQuarkSession.revision(for: ref.repo.id))
+        }
         if let hit = sites.first(where: { $0.key == key }) { return hit.pane }
         let p = SitePane(uid, engine: engine)
         if sites.count >= 8 { sites.removeFirst() }
@@ -604,7 +658,7 @@ final class TVBoxHubModel: ObservableObject {
         Task {
             defer { acting = false }
             if let ref = engine.site(item.uid), ref.site.kind == .jar {
-                let panel = JarSettingsPanel(ref.site.name, loginMenu: item.action == "LoginShow", onQuarkSignedIn: {
+                let panel = JarSettingsPanel(ref.site.name, loginMenu: item.action == "LoginShow", onSignedIn: {
                     JarQuarkSession.invalidate(ref.repo.id)
                 }) { [engine] event in
                     try await engine.jarWindow(item.uid, event: event)

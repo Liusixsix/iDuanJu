@@ -64,3 +64,7 @@ done
 test -s "$root/lib/lib/modules" && test -s "$root/JavaHost/host.jar" || exit 1
 cp "$base/NOTICE" "$SRCROOT/LICENSE" "$payload/"
 cp "$runtime/runtime-version" "$payload/"
+
+# Apply the request handler and DEX load adapter to the app copy only.
+# The distribution archive and the on-disk class converter remain untouched.
+bash "$base/JavaHost/prepare-home.sh" "$root" "$dir" "$base/JavaHost"

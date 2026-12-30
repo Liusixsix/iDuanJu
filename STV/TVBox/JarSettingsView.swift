@@ -1,32 +1,45 @@
 import ImageIO
 import SwiftUI
 
-enum JarSettingsLogin: String {
-    case waiting = "正在等待夸克登录二维码…"
-    case scan = "请用夸克扫码，并在客户端确认授权"
-    case confirming = "正在等待站点确认登录，可手动刷新"
-    case success = "站点已确认夸克登录成功"
-    case failed = "夸克登录失败，请重新选择登录"
-    case expired = "二维码已失效，请重新选择登录"
-    case timeout = "未收到登录确认，请刷新状态或重新登录"
+enum JarSettingsLogin {
+    case waiting, scan, confirming, success, failed, expired, timeout
+
+    func text(for drive: JarLoginPrompt.Drive) -> String {
+        switch self {
+        case .waiting: return "正在等待\(drive.title)登录二维码…"
+        case .scan: return "请用\(drive.title)扫码，并在客户端确认授权"
+        case .confirming: return "正在等待站点确认登录，可手动刷新"
+        case .success: return "站点已确认\(drive.title)登录成功"
+        case .failed: return "\(drive.title)登录失败，请重新选择登录"
+        case .expired: return "二维码已失效，请重新选择登录"
+        case .timeout: return "未收到登录确认，请刷新状态或重新登录"
+        }
+    }
 
     var finished: Bool { self == .success || self == .failed || self == .expired || self == .timeout }
 
+    struct Signal {
+        let drive: JarLoginPrompt.Drive?
+        let state: JarSettingsLogin
+    }
+
     // Only a plugin notification can confirm a login. Titles such as
     // “已登录＋启用中”, clicks, navigation and empty windows never do.
-    static func signal(_ message: String) -> Self? {
+    static func signal(_ message: String) -> Signal? {
         let value = message.replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
-        func matches(_ pattern: String) -> Bool {
-            let prefix = #"^(?:(?:夸克|夸父|quark)(?:网盘|云盘)?[：:]?)?"#
-            return value.range(of: prefix + pattern + #"($|[！!。.,，：:])"#,
-                               options: [.regularExpression, .caseInsensitive]) != nil
+        func match(_ pattern: String, _ state: Self) -> Signal? {
+            guard let range = value.range(of: pattern + #"(?=$|[！!。.,，：:])"#, options: .regularExpression) else { return nil }
+            if range.lowerBound == value.startIndex { return Signal(drive: nil, state: state) }
+            var label = String(value[..<range.lowerBound])
+            if label.last == "：" || label.last == ":" { label.removeLast() }
+            guard let drive = JarLoginPrompt.Drive.menu(label) else { return nil }
+            return Signal(drive: drive, state: state)
         }
-        if matches(#"(?:扫码)?(?:登[录陆]|授权)成功"#) { return .success }
-        if matches(#"(?:扫码)?(?:登[录陆]|授权|扫码)(?:失败|被拒绝|已取消)"#) { return .failed }
-        if matches(#"(?:(?:登[录陆])?二维码|登[录陆])(?:已)?(?:过期|失效)"#) { return .expired }
-        if matches(#"(?:扫码|登[录陆]|授权)(?:已)?超时"#) { return .timeout }
-        if matches(#"(?:已扫码|扫码成功|等待确认)"#) { return .confirming }
-        return nil
+        return match(#"(?:扫码)?(?:登[录陆]|授权)成功"#, .success)
+            ?? match(#"(?:扫码)?(?:登[录陆]|授权|扫码)(?:失败|被拒绝|已取消)"#, .failed)
+            ?? match(#"(?:(?:登[录陆])?二维码|登[录陆])(?:已)?(?:过期|失效)"#, .expired)
+            ?? match(#"(?:扫码|登[录陆]|授权)(?:已)?超时"#, .timeout)
+            ?? match(#"(?:已扫码|扫码成功|等待确认)"#, .confirming)
     }
 }
 
@@ -56,7 +69,7 @@ struct JarSettingsPage {
 
     private typealias Object = [String: Any]
     fileprivate(set) var rows: [Row] = []
-    private(set) var signal: JarSettingsLogin?
+    private var signals: [JarSettingsLogin.Signal] = []
     private(set) var notice = ""
     private(set) var waiting = false
     private var placeholder = false
@@ -73,9 +86,11 @@ struct JarSettingsPage {
         let messages = ["msg", "toast", "message"].compactMap { Self.text(reply[$0]) }
         let error = Self.text(reply["error"])
         notice = (notices.suffix(4) + [error ?? messages.first].compactMap { $0 }).joined(separator: "\n")
-        let signals = (notices + messages).compactMap(JarSettingsLogin.signal)
-        signal = signals.last(where: { $0.finished }) ?? signals.last
-        if let error { signal = JarSettingsLogin.signal(error).flatMap { $0 == .success ? nil : $0 } }
+        if reply["error"] != nil {
+            if let error, let signal = JarSettingsLogin.signal(error), signal.state != .success { signals = [signal] }
+        } else {
+            signals = (notices + messages).compactMap(JarSettingsLogin.signal)
+        }
         let ui = reply["ui"] as? Object
         if let window = (ui?["windows"] as? [Object])?.last, let id = Self.id(window["id"]) {
             if let title = Self.text(window["title"]) { rows.append(Row(text: title)) }
@@ -102,6 +117,17 @@ struct JarSettingsPage {
                 notice = links.isEmpty && windows == nil ? "操作已结束" : "此设置需要 Android 界面或外部应用"
             }
         }
+    }
+
+    func signal(for drive: JarLoginPrompt.Drive, verifiedCode: Bool) -> JarSettingsLogin? {
+        // A generic success toast may still belong to a previous menu selection.
+        let foreign = signals.contains { $0.drive != nil && $0.drive != drive }
+        let states = signals.compactMap { signal -> JarSettingsLogin? in
+            if let owner = signal.drive { return owner == drive ? signal.state : nil }
+            guard !foreign, verifiedCode || (signal.state != .success && signal.state != .confirming) else { return nil }
+            return signal.state
+        }
+        return states.last(where: { $0.finished }) ?? states.last
     }
 
     mutating func waitForWindow(previous: String) {
@@ -189,21 +215,23 @@ final class JarSettingsPanel: ObservableObject, Identifiable {
         }
     }
     private let loginMenu: Bool
-    @Published private(set) var showQuarkHint = false
+    @Published private(set) var showLoginHint = false
+    @Published private(set) var drive: JarLoginPrompt.Drive?
     @Published private(set) var login: JarSettingsLogin?
     private(set) var verified: URL?
     private var codeID: String?
     private var invalidated = Set<String>()
     private var otherImages = Set<String>()
+    private var canConfirmUnnamed = false
     private var scanConfirmed = false
     private var expires: ContinuousClock.Instant?
     private var poll: Task<Void, Never>?
-    private let onQuarkSignedIn: (@MainActor () -> Void)?
+    private let onSignedIn: (@MainActor () -> Void)?
     private var send: Send?
 
-    init(_ site: String, loginMenu: Bool = false, onQuarkSignedIn: (@MainActor () -> Void)? = nil, send: @escaping Send) {
+    init(_ site: String, loginMenu: Bool = false, onSignedIn: (@MainActor () -> Void)? = nil, send: @escaping Send) {
         self.loginMenu = loginMenu
-        self.onQuarkSignedIn = onQuarkSignedIn
+        self.onSignedIn = onSignedIn
         self.site = site
         self.send = send
     }
@@ -215,10 +243,13 @@ final class JarSettingsPanel: ObservableObject, Identifiable {
         guard !busy, let send, foreground, !Task.isCancelled else { return }
         if event != .poll {
             guard let label, page.rows.contains(where: { $0.action == event && $0.text == label }) else { return }
-            let quark = JarQuark.matches(label) || ["登录夸克", "夸克登录", "登陆夸克", "夸克登陆"].contains(label)
             let retry = login != nil && ["重试", "重新登录", "刷新二维码"].contains(label)
             invalidateCode()
-            login = loginMenu && (quark || retry) ? .waiting : nil
+            if !retry {
+                drive = loginMenu ? JarLoginPrompt.Drive.menu(label) : nil
+                otherImages.removeAll()
+            }
+            login = drive == nil ? nil : .waiting
         }
         await load { try await send(event.fields) }
     }
@@ -237,7 +268,7 @@ final class JarSettingsPanel: ObservableObject, Identifiable {
         if next.waiting, login == nil { next.waitForWindow(previous: page.waiting ? page.notice : "") }
         page = next
         if !automatic {
-            showQuarkHint = false
+            showLoginHint = false
             revision += 1
         }
         if page.rows.isEmpty, login == nil { await close() }
@@ -246,6 +277,7 @@ final class JarSettingsPanel: ObservableObject, Identifiable {
     private func invalidateCode() {
         if let codeID { invalidated.insert(codeID) }
         codeID = nil
+        canConfirmUnnamed = false
         scanConfirmed = false
         verified = nil
         expires = nil
@@ -254,8 +286,8 @@ final class JarSettingsPanel: ObservableObject, Identifiable {
     private func finishLogin(_ result: JarSettingsLogin) {
         invalidateCode()
         login = result
-        showQuarkHint = false
-        if result == .success { onQuarkSignedIn?() }
+        showLoginHint = false
+        if result == .success { onSignedIn?() }
     }
 
     private func applyLogin(_ next: inout JarSettingsPage) async {
@@ -264,10 +296,15 @@ final class JarSettingsPanel: ObservableObject, Identifiable {
             for row in next.rows {
                 guard let image = row.image, let id = row.imageID, !invalidated.contains(id), !otherImages.contains(id) else { continue }
                 if id == codeID { break }
-                let link = await Task.detached(priority: .utility) { JarQuark.link(in: image) }.value
+                let identified = await Task.detached(priority: .utility) { JarQuark.identifiedLink(in: image) }.value
                 guard send != nil else { return }
-                guard let link else { otherImages.insert(id); continue }
+                guard let (owner, link) = identified, drive == nil || drive == owner else {
+                    otherImages.insert(id)
+                    continue
+                }
                 if let codeID { invalidated.insert(codeID) }
+                drive = owner
+                canConfirmUnnamed = false
                 codeID = id
                 verified = link
                 if expires == nil { expires = .now + .seconds(180) }
@@ -275,18 +312,22 @@ final class JarSettingsPanel: ObservableObject, Identifiable {
                 break
             }
         }
-        if login == nil {
-            // Other providers keep their own images without a Quark handoff.
+        guard let drive, login != nil else {
+            // Unrecognized settings images stay visible without a handoff.
             next.rows.removeAll { $0.imageID.map(invalidated.contains) == true }
             return
         }
         let stale = next.hasImage && !next.rows.contains { $0.imageID != nil && $0.imageID == codeID }
+        // Empty frames may follow a scan. An unrelated image breaks that association
+        // until the current code reappears, even if the next frame reports success.
+        let signal = stale ? nil : next.signal(for: drive, verifiedCode: canConfirmUnnamed)
+        if next.hasImage { canConfirmUnnamed = !stale }
         if let state = login, !state.finished {
-            if let result = next.signal, result.finished, !stale {
+            if let result = signal, result.finished {
                 finishLogin(result)
             } else if let expires, .now >= expires {
                 finishLogin(.timeout)
-            } else if next.signal == .confirming && !stale {
+            } else if signal == .confirming {
                 scanConfirmed = true
                 login = .confirming
                 verified = nil
@@ -295,7 +336,7 @@ final class JarSettingsPanel: ObservableObject, Identifiable {
                 // visible, but accept the same unexpired one if it returns.
                 login = next.rows.contains { $0.imageID == codeID } ? .scan : .confirming
             }
-        } else if login == .timeout, !stale, next.signal == .success {
+        } else if login == .timeout, signal == .success {
             // A manual refresh may receive a late confirmation from this same session.
             finishLogin(.success)
         }
@@ -335,7 +376,7 @@ final class JarSettingsPanel: ObservableObject, Identifiable {
             $0.action != nil && !["取消", "关闭", "返回"].contains($0.text)
         }) {
             // A status heading from the plugin is not proof of a usable account.
-            showQuarkHint = true
+            showLoginHint = true
         }
         if page.waiting {
             page.endWait()
@@ -375,16 +416,16 @@ struct JarSettingsView: View {
         }, content: {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
-                    if let status = panel.login {
-                        Text(status.rawValue).font(.headline)
+                    if let status = panel.login, let drive = panel.drive {
+                        Text(status.text(for: drive)).font(.headline)
                             .accessibilityIdentifier("tvbox.jar.login.status")
-                        Text("此处登录由站点管理。如需在同一订阅和 JAR 内复用，请在详情或播放夸克线路时扫码，以 TVBox 配置中的保存状态为准。")
+                        Text("此处登录由站点管理。如需在同一订阅和 JAR 内复用，请在详情或播放对应网盘线路时扫码，以 TVBox 配置中的保存状态为准。")
                             .font(.footnote).foregroundStyle(STVTheme.secondary)
                     } else if !panel.page.notice.isEmpty {
                         Text(verbatim: panel.page.notice).foregroundStyle(STVTheme.secondary)
                     }
-                    if panel.showQuarkHint {
-                        Text("站点暂未提供登录选项。可以返回影片页，选择“夸克”或“夸父”线路尝试扫码。")
+                    if panel.showLoginHint {
+                        Text("站点暂未提供登录选项。可以返回影片页，选择对应网盘线路尝试扫码。")
                             .font(.footnote).foregroundStyle(STVTheme.secondary)
                     }
                     ForEach(rows.indices, id: \.self) { i in
@@ -411,8 +452,8 @@ struct JarSettingsView: View {
                 label(row).frame(minHeight: 44).contentShape(Rectangle())
             }
         } else { label(row) }
-        if row.image != nil, phase == .active, let url = panel.verified {
-            JarQuarkOpenButton(verified: url).id(row.imageID).frame(maxWidth: .infinity)
+        if row.image != nil, phase == .active, let drive = panel.drive, let url = panel.verified {
+            JarQuarkOpenButton(verified: url, drive: drive).id(row.imageID).frame(maxWidth: .infinity)
         }
     }
 

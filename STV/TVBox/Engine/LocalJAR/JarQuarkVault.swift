@@ -19,15 +19,35 @@ struct JarQuarkLogin: Codable, Equatable {
     }
 }
 
-/// One item per subscription and verified archive. The worker reads credentials
+/// One item per drive, subscription and verified archive. The worker reads credentials
 /// only after checking the process-local JAR grant. UI queries use attributes only.
 final class JarQuarkVault {
+    typealias Drive = JarLoginPrompt.Drive
+
     struct Scope: Hashable {
         let repoID: String
         let jar: String
+        // Only storage keys vary by drive. The host imports all drives into a
+        // single native session, so version and profile remain shared.
+        private(set) var drive: Drive = .quark
+
+        init(repoID: String, jar: String) {
+            self.repoID = repoID
+            self.jar = jar
+        }
+
+        fileprivate func item(_ drive: Drive) -> Scope {
+            var key = self
+            key.drive = drive
+            return key
+        }
+
         var runtime: String { LocalJarAuthorization.digest(repoID + ":" + jar + ".jar") }
-        static func service(_ repoID: String) -> String { "tvbox.quark.v1." + LocalJarAuthorization.digest(repoID) }
-        var service: String { Self.service(repoID) }
+        static func service(_ repoID: String, drive: Drive = .quark) -> String {
+            // Keep the original tvbox.quark.v1 service and account unchanged.
+            "tvbox.\(drive.rawValue).v1." + LocalJarAuthorization.digest(repoID)
+        }
+        var service: String { Self.service(repoID, drive: drive) }
         var resetKey: String { "tvbox.quark.profile." + runtime }
     }
 
@@ -37,8 +57,11 @@ final class JarQuarkVault {
     }
 
     struct Entry: Identifiable {
-        let id: String
+        let jar: String
+        let drive: Drive
         let expired: Bool
+        let version: Version
+        var id: String { drive.rawValue + ":" + jar }
     }
 
     protocol Storage {
@@ -60,7 +83,7 @@ final class JarQuarkVault {
 
         private func check(_ status: OSStatus) throws {
             if status == errSecMissingEntitlement { throw MissingEntitlement() }
-            guard status == errSecSuccess else { throw TVBoxError("暂时无法访问夸克登录凭证，请解锁后重试") }
+            guard status == errSecSuccess else { throw TVBoxError("暂时无法访问网盘登录凭证，请解锁后重试") }
         }
 
         func jars(_ service: String) throws -> [String] {
@@ -108,6 +131,7 @@ final class JarQuarkVault {
     private let defaults: UserDefaults
     private let lock = NSLock()
     private var versions = [Scope: Version]()
+    private var revocations = [Scope: UUID]()
     private var challenged = Set<Scope>()
     private var missing = Set<Scope>()
 
@@ -130,69 +154,127 @@ final class JarQuarkVault {
         return current(scope)
     }
 
+    // A credential refresh may recreate a site. Explicit logout/removal must
+    // permanently retire all the spiders opened before that action.
+    func revocation(_ scope: Scope) -> UUID? {
+        lock.lock(); defer { lock.unlock() }
+        return revocations[scope]
+    }
+
     func entries(_ repoID: String) throws -> [Entry] {
         lock.lock(); defer { lock.unlock() }
-        return try storage.jars(Scope.service(repoID)).sorted().map {
-            Entry(id: $0, expired: challenged.contains(Scope(repoID: repoID, jar: $0)))
+        return try Drive.allCases.flatMap { drive in
+            try storage.jars(Scope.service(repoID, drive: drive)).sorted().map { jar in
+                let scope = Scope(repoID: repoID, jar: jar)
+                let item = scope.item(drive)
+                missing.remove(item)
+                return Entry(jar: jar, drive: drive, expired: challenged.contains(item), version: current(scope))
+            }
         }
     }
 
-    /// Another login or an explicit logout wins over late QR replies.
     func save(_ login: JarQuarkLogin, for scope: Scope, expected: Version) throws {
+        let fields = ["quarkCookie": login.quarkCookie, "quarkServiceTicket": login.quarkServiceTicket]
+        guard let account = JarDriveLogin(drive: .quark, fields: fields) else {
+            throw TVBoxError("夸克登录凭证不完整")
+        }
+        try save(account, for: scope, expected: expected)
+    }
+
+    /// Another login or an explicit logout wins over late QR replies.
+    func save(_ login: JarDriveLogin, for scope: Scope, expected: Version) throws {
         lock.lock(); defer { lock.unlock() }
         guard current(scope) == expected else { throw CancellationError() }
-        let data = try JSONEncoder().encode(login)
-        try storage.write(data, to: scope)
-        missing.remove(scope)
-        guard try storage.read(scope) == data else { throw TVBoxError("无法确认夸克登录凭证已保存") }
-        challenged.remove(scope)
-        versions[scope]?.revision += 1
+        let item = scope.item(login.drive)
+        let previous = try read(item)
+        let replacing = previous.map { decode($0, drive: login.drive) != login } ?? false
+        let data = try JSONEncoder().encode(login.fields)
+        try storage.write(data, to: item)
+        missing.remove(item)
+        // Invalidate old sessions even if the device locks during read-back.
+        // Without a stable account ID, changed credentials may be a new user.
+        if replacing { rotate(scope) }
+        else { versions[scope]?.revision += 1 }
+        guard try storage.read(item) == data else { throw TVBoxError("无法确认\(login.drive.title)登录凭证已保存") }
+        challenged.remove(item)
     }
 
-    /// One incompatible spider asking for a new scan must not erase an account
+    /// An incompatible spider asking for a new scan must not erase an account
     /// that is still working in the other sites. Do not infer expiry from a timeout.
-    func challenge(_ scope: Scope, expected: Version) {
+    func challenge(_ scope: Scope, expected: Version, drive: Drive = .quark) {
         lock.lock(); defer { lock.unlock() }
-        if current(scope) == expected { challenged.insert(scope) }
+        if current(scope) == expected { challenged.insert(scope.item(drive)) }
     }
 
-    func logout(_ scope: Scope) throws {
+    func logout(_ scope: Scope, drive: Drive = .quark, expected: Version? = nil) throws {
         lock.lock(); defer { lock.unlock() }
-        try reset(scope)
+        if let expected, current(scope) != expected { throw CancellationError() }
+        try remove(scope.item(drive))
+        revocations[scope] = UUID()
+        rotate(scope)
     }
 
-    /// Removing a subscription must not silently restore an account when
-    /// the same URL is imported again. This runs on the TVBox disk queue.
+    /// Invalidate pending logins, including ones without a saved item, and
+    /// remove all drives before the same subscription can be imported again.
     func forget(_ repoID: String) {
         lock.lock(); defer { lock.unlock() }
-        let saved = (try? storage.jars(Scope.service(repoID))) ?? []
-        var scopes = Set(saved.map { Scope(repoID: repoID, jar: $0) })
-        scopes.formUnion(versions.keys.filter { $0.repoID == repoID && !missing.contains($0) })
-        for scope in scopes { try? reset(scope) }
-        // Expire the token of an in-flight first login, even with no saved item.
-        for scope in versions.keys.filter({ $0.repoID == repoID }) { versions[scope]?.revision += 1 }
+        let known = versions.keys.filter { $0.repoID == repoID }
+        var affected = Set<Scope>()
+        for drive in Drive.allCases {
+            let saved = (try? storage.jars(Scope.service(repoID, drive: drive))) ?? []
+            var scopes = Set(saved.map { Scope(repoID: repoID, jar: $0) })
+            scopes.formUnion(known.filter { !missing.contains($0.item(drive)) })
+            for scope in scopes { try? remove(scope.item(drive)) }
+            affected.formUnion(scopes)
+        }
+        for scope in known { revocations[scope] = UUID() }
+        for scope in affected { rotate(scope) }
+        for scope in known where !affected.contains(scope) { versions[scope]?.revision += 1 }
     }
 
-    private func reset(_ scope: Scope) throws {
-        try storage.remove(scope)
+    private func remove(_ item: Scope) throws {
+        try storage.remove(item)
+        missing.insert(item)
+        challenged.remove(item)
+    }
+
+    private func rotate(_ scope: Scope) {
         let version = Version(profile: UUID().uuidString)
-        // Native sessions can hold credentials independently of Keychain. Rotate
-        // their identity and profile even if an old JNI call finishes after logout.
+        // Native sessions can hold credentials independently of Keychain.
         defaults.set(version.profile, forKey: scope.resetKey)
         versions[scope] = version
-        missing.insert(scope)
-        challenged.remove(scope)
+    }
+
+    // Cache misses only. A hot request reads just the saved services without
+    // retaining decrypted cookies or tokens between calls.
+    private func read(_ item: Scope) throws -> Data? {
+        if missing.contains(item) { return nil }
+        guard let data = try storage.read(item) else {
+            missing.insert(item)
+            return nil
+        }
+        return data
+    }
+
+    private func decode(_ data: Data, drive: Drive) -> JarDriveLogin? {
+        guard let fields = try? JSONDecoder().decode([String: String].self, from: data) else { return nil }
+        return JarDriveLogin(drive: drive, fields: fields)
     }
 
     private func payload(_ scope: Scope, expected: Version) throws -> Data? {
         lock.lock(); defer { lock.unlock() }
         guard current(scope) == expected else { throw CancellationError() }
-        if missing.contains(scope) { return nil }
-        guard let data = try storage.read(scope) else {
-            missing.insert(scope)
-            return nil
+        var fields = [String: String]()
+        for drive in Drive.allCases {
+            let item = scope.item(drive)
+            guard let data = try read(item) else { continue }
+            guard let login = decode(data, drive: drive) else {
+                challenged.insert(item)
+                continue
+            }
+            fields.merge(login.fields) { original, _ in original }
         }
-        return data
+        return fields.isEmpty ? nil : try JSONEncoder().encode(fields)
     }
 
     /// JavaHost accepts a path, not inline JSON, and may recreate a session
@@ -220,8 +302,9 @@ final class JarQuarkVault {
             try data.write(to: file, options: [.withoutOverwriting, .completeFileProtection])
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         } catch {
-            throw TVBoxError("无法向站点提供夸克登录信息，请解锁后重试")
+            throw TVBoxError("无法向站点提供网盘登录信息，请解锁后重试")
         }
+        guard self.version(scope) == version else { throw CancellationError() }
         return try run(file.path)
     }
 }

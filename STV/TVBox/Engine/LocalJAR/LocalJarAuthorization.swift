@@ -44,7 +44,7 @@ enum LocalJarAuthorization {
         lock.lock()
         grants[repoID] = grant
         lock.unlock()
-        JarQuarkSession.invalidate(repoID)
+        JarQuarkSession.invalidate(repoID, accountChanged: false)
     }
 
     /// A RepoRuntime holds a value snapshot. Compute its potentially large

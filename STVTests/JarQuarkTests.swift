@@ -44,7 +44,7 @@ final class JarQuarkTests: XCTestCase {
         XCTAssertFalse(state.applies(episode, now: 12))
     }
 
-    func testDetailOnlyHandlesFreshQuarkPromptAndDismissesOnConfirmation() throws {
+    func testDetailIgnoresInvalidCodesAndDismissesOnConfirmation() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -59,7 +59,7 @@ final class JarQuarkTests: XCTestCase {
             watch.poll()
         }
         try post("baidu", "")
-        try post("uc", "https://su.uc.cn/1_n0ZCv?token=fixture&client_id=381")
+        try post("uc", link)
         try post("quark", link + "&next=unknown")
         XCTAssertTrue(events.isEmpty)
         XCTAssertEqual(watch.remainingMs, 0)
@@ -68,7 +68,7 @@ final class JarQuarkTests: XCTestCase {
         guard case .code(let code) = events.first else { return XCTFail("Missing detail sign-in") }
         XCTAssertEqual(code.drive, .quark)
         try post("quark", "", signedIn: true)
-        XCTAssertEqual(events.last, .quarkConfirmed)
+        XCTAssertEqual(events.last, .confirmed(.quark))
         watch.requestFinished()
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
@@ -88,7 +88,41 @@ final class JarQuarkTests: XCTestCase {
         XCTAssertTrue(rejected)
         presenter.update(.ended, request: "two", site: "") {}
         XCTAssertFalse(overlay.isHidden)
-        presenter.update(.signedIn, request: "one", site: "") {}
+        presenter.update(.saved(.quark), request: "one", site: "") {}
         XCTAssertTrue(overlay.isHidden)
+    }
+}
+
+extension JarQuarkTests {
+    func testCancellationIsPerEpisodeAndProvider() {
+        let episode = JarQuark.Episode(site: "test", detail: "film", index: 2)
+        var state = JarQuark.Dismissal()
+        state.record(episode, drive: .uc, now: 1)
+        state.record(episode, drive: .baidu, now: 3)
+        XCTAssertTrue(state.applies(episode, drive: .uc, now: 4))
+        XCTAssertTrue(state.applies(episode, drive: .baidu, now: 4))
+        XCTAssertFalse(state.applies(episode, drive: .quark, now: 4))
+        XCTAssertFalse(state.applies(episode, drive: .uc, now: 12))
+        XCTAssertTrue(state.applies(episode, drive: .baidu, now: 12))
+    }
+
+    func testBaiduImageOnlyOffersHandoffForDecodedLoginContent() async throws {
+        let raw = "https://wappass.baidu.com/wp/?qrlogin&sign=fixture"
+        let generator = CIFilter.qrCodeGenerator()
+        generator.message = Data(raw.utf8)
+        let qr = try XCTUnwrap(generator.outputImage).transformed(by: .init(scaleX: 6, y: 6))
+        let pixels = qr.composited(over: CIImage(color: .white).cropped(to: qr.extent.insetBy(dx: -32, dy: -32)))
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        let data = try XCTUnwrap(context.pngRepresentation(of: pixels, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB()))
+        let image = try XCTUnwrap(JarLoginImage.decode(data))
+        XCTAssertEqual(JarQuark.link(in: image, drive: .baidu)?.absoluteString, raw)
+        XCTAssertNil(JarQuark.link(in: image, drive: .uc))
+        XCTAssertNil(JarLoginImage.decode(Data("<html>error</html>".utf8)))
+        XCTAssertNil(JarLoginImage.decode(Data(repeating: 1, count: 524_289)))
+        let unrelated = try XCTUnwrap(URL(string: "https://example.invalid/v2/api/qrcode?sign=fixture"))
+        do {
+            _ = try await JarLoginImage.fetch(unrelated)
+            XCTFail("unexpected remote image")
+        } catch let error as URLError { XCTAssertEqual(error.code, .badURL) }
     }
 }

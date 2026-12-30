@@ -7,6 +7,10 @@ SPDX-License-Identifier: GPL-3.0-only
 预编译的 OpenJDK Zero 和 JavaHost 来自该仓库发布的 AppleRuntime-ios.tar.gz。
 https://github.com/oilycn/Gnoix-TvboxRuntimePlugin/releases/tag/v1.0.0
 上游构建源码 https://github.com/jo32/tvbox-silicon/tree/beefb974eec94ee35a9d022a816b9bad8edf4d15
+JavaHost/PluginSession.java 和 LazyDexArchive.java 源自上述固定版本，按 GPL-3.0 提供。定制版拆分首页与推荐，限制重复详情调用，并为 DEX 类目录增加缓存。
+JavaHost/DirectPlayer.java 在定制加载器提供的类定义中识别仅返回原直链的播放方法。DexIndexCache.java 读写有界的索引文件。
+JavaHost/PrepareMedia.java 仅适配构建副本内的 CloudDriveBridge 和 HttpDiagnostics，配合 MediaReady.java 通知本机媒体探测结果。
+JavaHost/PrepareLoader.java 与 IOSFileMode.java 为定制版适配，使用运行时已有的 ASM，在按需加载 DEX 类时处理部分文件权限请求。
 JavaHost 所附 Java 依赖保留在原始 JAR 中，各组件的许可信息以各自的 META-INF 和上游声明为准。
 本项目直接在应用进程中使用上述运行时。以下节选自上游 NOTICE，限本模块引入的组件。
 

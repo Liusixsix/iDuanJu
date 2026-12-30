@@ -8,6 +8,23 @@ final class JarArchiveTests: XCTestCase {
     private let tag = NSObject()
     private var cache: URL { root.appendingPathComponent("cache") }
 
+    private final class Responses: TVBoxHttp {
+        var requests: [NetRequest] = []
+        var replies: [NetResponse] = []
+        func execute(_ request: NetRequest) throws -> NetResponse {
+            requests.append(request)
+            guard !replies.isEmpty else { throw URLError(.resourceUnavailable) }
+            return replies.removeFirst()
+        }
+        func cancel(_ tag: AnyObject) {}
+    }
+
+    private func expireIndex() throws {
+        let files = try FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)
+        let index = try XCTUnwrap(files.first { $0.pathExtension == "index" })
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: index.path)
+    }
+
     override func tearDown() {
         try? FileManager.default.removeItem(at: root)
         super.tearDown()
@@ -38,6 +55,70 @@ final class JarArchiveTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), data)
     }
 
+    func testExpiredArchiveRevalidatesWithoutDownloadingUnchangedBytes() throws {
+        let data = JarFixture.jar()
+        let etag = #"W/"release-1""#
+        let http = Responses()
+        let checksumURL = "https://jar.example/current.md5"
+        let checksum = NetResponse(code: 200, url: checksumURL, headers: [:], body: Data(Bytes.hex(Bytes.md5(Array(data))).utf8))
+        let headers = ["etag": [etag]]
+        http.replies = [checksum, NetResponse(code: 200, url: address, headers: headers, body: data),
+                        checksum, NetResponse(code: 304, url: address, headers: headers, body: Data()), checksum]
+        func load() throws -> URL {
+            try JarArchive(directory: cache).resolve(address + ";md5;" + checksumURL, http: http, tag: tag, timeoutMs: 2000)
+        }
+        let file = try load()
+        try expireIndex()
+        XCTAssertEqual(try load(), file)
+        XCTAssertEqual(try load(), file)
+        XCTAssertEqual(http.requests.map(\.url), [checksumURL, address, checksumURL, address, checksumURL])
+        XCTAssertEqual(http.requests.map { $0.headers["If-None-Match"] }, [nil, nil, nil, etag, nil])
+        XCTAssertEqual(http.requests.map(\.redirect), [true, true, true, false, true])
+        XCTAssertEqual(try Data(contentsOf: file), data)
+    }
+
+    func testExpiredArchiveRepairsDamagedBytesAndAcceptsNewVersion() throws {
+        let data = JarFixture.jar(), changed = JarFixture.jar("new.class")
+        let http = Responses()
+        let first = NetResponse(code: 200, url: address, headers: ["ETag": ["\"v1\""]], body: data)
+        http.replies = [first, NetResponse(code: 304, url: address, headers: [:], body: Data()), first,
+                        NetResponse(code: 200, url: address, headers: ["ETag": ["\"v2\""]], body: changed)]
+        let archive = JarArchive(directory: cache)
+        func load() throws -> URL { try archive.resolve(address, http: http, tag: tag, timeoutMs: 2000) }
+        let file = try load()
+        try expireIndex()
+        try Data(repeating: 0, count: data.count).write(to: file)
+        XCTAssertEqual(try load(), file)
+        XCTAssertEqual(try Data(contentsOf: file), data)
+        try expireIndex()
+        let fresh = try load()
+        XCTAssertNotEqual(fresh, file)
+        XCTAssertEqual(try Data(contentsOf: fresh), changed)
+        XCTAssertEqual(http.requests.map { $0.headers["If-None-Match"] }, [nil, "\"v1\"", nil, "\"v1\""])
+    }
+
+    func testValidatorNeverFollowsRedirectOrAcceptsInjectedHeader() throws {
+        let http = Responses()
+        let data = JarFixture.jar()
+        http.replies = [
+            NetResponse(code: 200, url: address, headers: ["etag": ["\"v1\""]], body: data),
+            NetResponse(code: 302, url: address, headers: [:], body: Data()),
+            NetResponse(code: 200, url: "https://other.example/file", headers: ["etag": ["\"other\""]], body: data),
+            NetResponse(code: 200, url: address, headers: ["etag": ["\"bad\r\nX-Header: test\""]], body: data),
+            NetResponse(code: 304, url: address, headers: [:], body: Data())
+        ]
+        func load() throws -> URL { try JarArchive(directory: cache).resolve(address, http: http, tag: tag, timeoutMs: 2000) }
+        let file = try load()
+        for _ in 0..<2 {
+            try expireIndex()
+            XCTAssertEqual(try load(), file)
+        }
+        try expireIndex()
+        XCTAssertThrowsError(try load())
+        XCTAssertEqual(http.requests.map(\.redirect), [true, false, true, true, true])
+        XCTAssertEqual(http.requests.map { $0.headers["If-None-Match"] }, [nil, "\"v1\"", nil, nil, nil])
+    }
+
     func testRemoteFingerprintAndMismatchFailClosed() throws {
         let data = JarFixture.jar("classes.dex", payload: [100, 101, 120, 10, 48, 51, 53, 0])
         let sum = Bytes.hex(Bytes.md5(Array(data)))
@@ -54,6 +135,102 @@ final class JarArchiveTests: XCTestCase {
                 XCTAssertTrue($0.localizedDescription.contains("MD5"))
             }
         }
+    }
+
+    private struct HeldFingerprint {
+        let owner = NSObject()
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let http: JarFixture.Stub
+        let checksum = "https://jar.example/current.md5"
+
+        init() {
+            let data = JarFixture.jar()
+            let digest = Data(Bytes.hex(Bytes.md5(Array(data))).utf8)
+            http = JarFixture.Stub { [owner, started, release] request in
+                if request.url.hasSuffix(".jar") { return data }
+                if request.tag === owner {
+                    started.signal()
+                    guard release.wait(timeout: .now() + 6) == .success else { throw URLError(.timedOut) }
+                }
+                return digest
+            }
+        }
+    }
+
+    private func loadAsync(_ archive: JarArchive, _ raw: String, _ http: TVBoxHttp,
+                           _ tag: NSObject = NSObject(), cancelled: Bool = false,
+                           onResolve: @escaping () throws -> Void = {}) -> XCTestExpectation {
+        let done = expectation(description: "archive request")
+        DispatchQueue.global().async {
+            defer { done.fulfill() }
+            do {
+                _ = try archive.resolvePlugin(raw, http: http, tag: tag, timeoutMs: 8_000, onResolve: onResolve)
+                XCTAssertFalse(cancelled)
+            } catch is CancellationError { XCTAssertTrue(cancelled) }
+            catch { XCTFail("Unexpected archive error: \(error)") }
+        }
+        return done
+    }
+
+    func testSharedFingerprintStillChecksWaiterAccessAndRepairsChangedBytes() throws {
+        let archive = JarArchive(directory: cache)
+        let a = HeldFingerprint()
+        let raw = address + ";md5;" + a.checksum
+        let owner = loadAsync(archive, raw, a.http, a.owner)
+        XCTAssertEqual(a.started.wait(timeout: .now() + 2), .success)
+        let directory = cache
+        let waiter = loadAsync(archive, raw, a.http) {
+            let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            let jar = try XCTUnwrap(files.first { $0.pathExtension == "jar" })
+            try Data("changed".utf8).write(to: jar)
+        }
+        awaitWaiters(1, archive)
+        a.release.signal()
+        wait(for: [owner, waiter], timeout: 4)
+        XCTAssertEqual(a.http.requests.map(\.url), [a.checksum, address, address])
+    }
+
+    private func awaitWaiters(_ count: Int, _ archive: JarArchive) {
+        for _ in 0..<400 where archive.waiterCount != count { Thread.sleep(forTimeInterval: 0.005) }
+        XCTAssertEqual(archive.waiterCount, count)
+    }
+
+    func testOnlyOverlappingRequestsWithIdenticalScopeAndEndpointsShareFingerprint() throws {
+        let archive = JarArchive(directory: cache)
+        let a = HeldFingerprint(), b = HeldFingerprint()
+        let raw = address + ";md5;" + a.checksum
+        let owner = loadAsync(archive, raw, a.http, a.owner)
+        XCTAssertEqual(a.started.wait(timeout: .now() + 2), .success)
+        let same = loadAsync(archive, raw, a.http)
+        let otherScope = loadAsync(archive, raw, b.http)
+        let otherChecksum = loadAsync(archive, raw + "?other", a.http)
+        awaitWaiters(3, archive)
+        a.release.signal()
+        wait(for: [owner, same, otherScope, otherChecksum], timeout: 4)
+        XCTAssertEqual(a.http.requests.map(\.url), [a.checksum, address, a.checksum + "?other"])
+        XCTAssertEqual(b.http.requests.map(\.url), [a.checksum])
+
+        _ = try archive.resolve(raw, http: a.http, tag: tag, timeoutMs: 2_000)
+        XCTAssertEqual(a.http.requests.last?.url, a.checksum)
+        XCTAssertEqual(a.http.requests.count, 4)
+    }
+
+    func testCancelledFingerprintOwnerLeavesWaiterFreeToFetchAgain() {
+        let archive = JarArchive(directory: cache)
+        let a = HeldFingerprint()
+        let raw = address + ";md5;" + a.checksum
+        let owner = loadAsync(archive, raw, a.http, a.owner, cancelled: true)
+        XCTAssertEqual(a.started.wait(timeout: .now() + 2), .success)
+        let retry = loadAsync(archive, raw, a.http)
+        let cancelled = loadAsync(archive, raw, a.http, tag, cancelled: true)
+        awaitWaiters(2, archive)
+        archive.cancel(tag: tag)
+        wait(for: [cancelled], timeout: 2)
+        archive.cancel(tag: a.owner)
+        a.release.signal()
+        wait(for: [owner, retry], timeout: 4)
+        XCTAssertEqual(a.http.requests.map(\.url), [a.checksum, a.checksum, address])
     }
 
     func testImportedFilesUseScopedTransportAndRefreshAfterReimport() throws {

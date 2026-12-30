@@ -2,11 +2,44 @@ import XCTest
 @testable import STV
 
 final class JarLineTests: XCTestCase {
-    private func detail(_ names: [String], _ urls: [String], jar: Bool = true) throws -> HGSeriesDetail {
+    private func detail(_ names: [String], _ urls: [String], jar: Bool = true,
+                        scores: JarLineStats.Scores = [:]) throws -> HGSeriesDetail {
         let item = JSONObject().put("vod_name", "离线样例").put("vod_play_from", names.joined(separator: "$$$"))
             .put("vod_play_url", urls.joined(separator: "$$$"))
         let site = TVBoxSite(key: "a", name: "站点", type: jar ? 3 : 1, api: jar ? "csp_Demo" : "https://cms.example/")
-        return try VodMapper.detail(JSONObject().put("list", [item]), "site", "film#1", site) { $0 }
+        return try VodMapper.detail(JSONObject().put("list", [item]), "site", "film#1", site, scores: scores) { $0 }
+    }
+
+    func testResolutionScoresUseRecentStableRoutesAndPreserveIDs() throws {
+        let stats = JarLineStats()
+        let labels = ["直连1", "直连2", "直连3", "夸克"]
+        let media = ["01$x#02$y", "01$a#02$b", "01$c#02$d", "01$e#02$f"]
+        func record(_ index: Int, _ duration: TimeInterval?) {
+            stats.record(site: "s", parser: "p", revision: 1, index: index, flag: labels[index], duration: duration, now: 1)
+        }
+        func scores() -> JarLineStats.Scores { stats.scores(site: "s", parser: "p", revision: 1, now: 2) }
+        for _ in 0..<2 { record(2, 0.4) }
+        XCTAssertEqual(try detail(labels, media, scores: scores()).lines.map(\.name), labels)
+        record(2, 0.4)
+        for _ in 0..<3 { record(1, 2); record(3, 0.01) }
+        let mapped = try detail(labels, media, scores: scores())
+        XCTAssertEqual(mapped.lines.map(\.id), ["2", "1", "0", "3"])
+        XCTAssertEqual(mapped.episodes.last?.vid, "film#1#2#1")
+        XCTAssertEqual(mapped.lines[2].episodes.first?.vid, "film#1#0#0")
+        XCTAssertEqual(try detail(labels, media, jar: false, scores: scores()).lines.map(\.name), labels)
+        var reversed = media
+        reversed[2] = "02$c#01$d"
+        XCTAssertEqual(try detail(labels, reversed, scores: scores()).lines.first?.id, "1")
+        record(2, nil)
+        XCTAssertEqual(try detail(labels, media, scores: scores()).lines.first?.id, "1")
+        XCTAssertTrue(stats.scores(site: "b", parser: "p", revision: 1, now: 2).isEmpty)
+        XCTAssertTrue(stats.scores(site: "s", parser: "q", revision: 1, now: 2).isEmpty)
+        XCTAssertTrue(stats.scores(site: "s", parser: "p", revision: 2, now: 2).isEmpty)
+        XCTAssertTrue(stats.scores(site: "s", parser: "p", revision: 1, now: 1801).isEmpty)
+        for _ in 0..<128 { record(0, nil) }
+        XCTAssertEqual(scores().count, 1)
+        XCTAssertEqual(scores().values.first?.attempts, 12)
+        XCTAssertEqual(try detail(labels, media, scores: scores()).lines.map(\.id), ["1", "2", "0", "3"])
     }
 
     func testDirectFirstKeepsLineAndEpisodeIDsAndStableTies() throws {
@@ -30,6 +63,18 @@ final class JarLineTests: XCTestCase {
         let names = ["优汐智1", "优汐无限1", "夸父原2", "夸父智2", "线路A"]
         let result = try detail(names, names.map { _ in "opaque" })
         XCTAssertEqual(result.lines.map(\.id), ["4", "3", "2", "0", "1"])
+    }
+
+    func testOtherDrivesPreferSmartWithoutMovingTheirSlotsOrChangingHistoryIDs() throws {
+        let labels = ["优汐原1", "115网盘原", "百度原1", "优汐智2", "阿里云盘原", "115网盘智", "百度转码", "阿里云盘智能"]
+        let urls = Array(repeating: "第一集$opaque", count: labels.count)
+        let result = try detail(labels, urls)
+        XCTAssertEqual(result.lines.map(\.id), ["3", "5", "6", "0", "7", "1", "2", "4"])
+        XCTAssertEqual(result.episodes.first?.vid, "film#1#3#0")
+        XCTAssertEqual(try detail(labels, urls, jar: false).lines.map(\.name), labels)
+        var mismatch = Array(repeating: "上集$a#下集$b", count: labels.count)
+        for i in [3, 5, 6, 7] { mismatch[i] = "下集$b#上集$a" }
+        XCTAssertEqual(try detail(labels, mismatch).lines.first?.id, "0")
     }
 
     func testQuarkPrecedesOtherCloudsWithoutDroppingManualChoices() throws {
@@ -89,10 +134,21 @@ final class JarLineTests: XCTestCase {
             let input = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
             let params = try XCTUnwrap(input["params"] as? [String: Any])
             if params["_warm"] != nil { return #"{"result":{}}"# }
+            if let film = params["ids"] as? String, film.hasPrefix("ranking") {
+                return #"{"result":{"list":[{"vod_name":"样例","vod_play_from":"直连1$$$直连2","vod_play_url":"1$https://cdn.example/a.mp4$$$1$https://cdn.example/b.mp4"}]}}"#
+            }
             if params["ids"] != nil {
                 return #"{"result":{"list":[{"vod_name":"样例","vod_play_from":"网盘$$$直连","vod_play_url":"1$cloud$$$1$direct"}]}}"#
             }
             let play = try XCTUnwrap(params["play"] as? String)
+            if play.hasPrefix("notice-") {
+                let notices: [String: Any] = ["msg": "请先登录", "message": "请扫码", "errorCode": "AUTH",
+                                              "error": "源异常", "code": 403, "status": 500, "success": false]
+                let field = String(play.dropFirst("notice-".count))
+                let value = try XCTUnwrap(notices[field])
+                let url = params["flag"] as? String == "直连1" ? "" : "https://cdn.example/notice.mp4"
+                return RT.json(["result": ["parse": 0, "url": url, field: value]])
+            }
             if play == "cloud" || play == "direct" {
                 XCTAssertEqual(params["flag"] as? String, play == "cloud" ? "网盘" : "直连")
                 XCTAssertEqual(params["detailID"] as? String, "film#1")
@@ -113,6 +169,50 @@ final class JarLineTests: XCTestCase {
         LocalJarAuthorization.setAllowed(true, for: id, config: config)
         engine.setRepos([repo], active: id)
         try await body(engine, repo, TVBoxConfig.siteUid(id, site.key))
+    }
+
+    func testLoginAndErrorNoticesNeverPromoteOrPenalizeLines() async throws {
+        try await withEngine { engine, _, uid in
+            for field in ["msg", "message", "errorCode", "error", "code", "status", "success"] {
+                func episode(_ index: Int) -> HGEpisode {
+                    let media = RT.json(["f": "直连\(index + 1)", "id": "notice-" + field])
+                    return HGEpisode(ep: 1, vid: "rankingA#\(index)#0", duration: 0, title: "", media: media)
+                }
+                // A message with no URL remains an error. A placeholder URL still resolves.
+                do {
+                    _ = try await engine.resolve(uid, episode(0))
+                    XCTFail("Empty address must still fail")
+                } catch { XCTAssertFalse(error is CancellationError) }
+                let placeholder = try await engine.resolve(uid, episode(1))
+                XCTAssertEqual(placeholder.url, "https://cdn.example/notice.mp4")
+            }
+            let before = try await engine.detail(uid, "rankingA")
+            XCTAssertEqual(before.lines.first?.id, "0")
+            let second = try XCTUnwrap(before.lines.last?.episodes.first)
+            for _ in 0..<2 { _ = try await engine.resolve(uid, second) }
+            let afterTwo = try await engine.detail(uid, "rankingB")
+            XCTAssertEqual(afterTwo.lines.first?.id, "0")
+            _ = try await engine.resolve(uid, second)
+            let afterThree = try await engine.detail(uid, "rankingC")
+            XCTAssertEqual(afterThree.lines.first?.id, "1")
+        }
+    }
+
+    func testResolutionLearnsOncePerCallAndRevisionResetsDefault() async throws {
+        try await withEngine { engine, repo, uid in
+            let before = try await engine.detail(uid, "rankingA")
+            XCTAssertEqual(before.lines.first?.id, "0")
+            let manual = try XCTUnwrap(before.lines.last?.episodes.first)
+            for _ in 0..<3 { _ = try await engine.resolve(uid, manual) }
+            let next = try await engine.detail(uid, "rankingB")
+            XCTAssertEqual(next.lines.first?.id, "1")
+            let history = HGEpisode(ep: 1, vid: "rankingB#0#0", duration: 0, title: "")
+            let resolved = try await engine.resolve(uid, history)
+            XCTAssertEqual(resolved.url, "https://cdn.example/a.mp4")
+            JarQuarkSession.invalidate(repo.id)
+            let after = try await engine.detail(uid, "rankingB")
+            XCTAssertEqual(after.lines.first?.id, "0")
+        }
     }
 
     func testRestoredAndManualChoiceUseOriginalLineAndRequireGrant() async throws {

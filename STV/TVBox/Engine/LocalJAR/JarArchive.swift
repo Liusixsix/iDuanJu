@@ -17,16 +17,31 @@ final class JarArchive {
 
     init(directory: URL) { self.directory = directory }
 
+    var waiterCount: Int {
+        condition.lock(); defer { condition.unlock() }
+        return jobs.count - loading.count
+    }
+
     private final class Job {
+        let ref: SpiderRef
         let http: TVBoxHttp
         let tag: AnyObject
         let deadline: DispatchTime
         var cancelled = false // protected by condition
+        var sharedMD5: String? // protected by condition
 
-        init(_ http: TVBoxHttp, _ tag: AnyObject, _ timeoutMs: Int) {
+        init(_ ref: SpiderRef, _ http: TVBoxHttp, _ tag: AnyObject, _ timeoutMs: Int) {
+            self.ref = ref
             self.http = http
             self.tag = tag
             deadline = .now() + .milliseconds(min(60_000, max(0, timeoutMs)))
+        }
+
+        // TVBoxEngine.http creates a separate immutable scope per subscription
+        // and policy. Opaque URL bytes must also match, even for Unicode aliases.
+        func matches(_ other: Job) -> Bool {
+            http === other.http && ref.url.utf8.elementsEqual(other.ref.url.utf8)
+                && ref.md5.utf8.elementsEqual(other.ref.md5.utf8)
         }
     }
 
@@ -73,18 +88,26 @@ final class JarArchive {
         }
     }
 
-    func resolvePlugin(_ raw: String, http: TVBoxHttp, tag: AnyObject, timeoutMs: Int) throws -> Plugin {
+    func resolvePlugin(_ raw: String, http: TVBoxHttp, tag: AnyObject, timeoutMs: Int,
+                       onResolve: () throws -> Void = {}) throws -> Plugin {
         let ref = SpiderRef.parse(raw)
         guard !ref.isEmpty else { throw TVBoxError("配置没有给出 JAR 地址") }
         guard !ref.image else { throw TVBoxError("本机只支持普通 JAR 文件") }
         try Self.checkAddress(ref.url, http)
-        let job = Job(http, tag, timeoutMs)
+        if TVBoxUrl.isHttp(ref.md5) { try Self.checkAddress(ref.md5, http) }
+        let job = Job(ref, http, tag, timeoutMs)
         condition.lock()
         jobs.append(job)
         var owner = false
+        var verifiedMD5: String?
         defer {
             condition.lock()
             jobs.removeAll { $0 === job }
+            // Hand off only a successful, newly fetched remote digest to current
+            // waiters. Never extend it to later requests via a second handoff.
+            if let verifiedMD5, !job.cancelled, !Task.isCancelled {
+                for waiting in jobs where waiting.matches(job) { waiting.sharedMD5 = verifiedMD5 }
+            }
             if owner { loading.remove(ref.url); condition.broadcast() }
             condition.unlock()
         }
@@ -92,17 +115,46 @@ final class JarArchive {
             _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05))
         }
         owner = loading.insert(ref.url).inserted
+        let sharedMD5 = job.sharedMD5
         condition.unlock()
         _ = try remaining(job)
 
-        let expected = try fingerprint(ref, job)
+        try onResolve()
+        let expected = try sharedMD5 ?? fingerprint(ref, job)
+        let plugin = try resolveFile(ref, expected, job)
+        if sharedMD5 == nil, TVBoxUrl.isHttp(ref.url), TVBoxUrl.isHttp(ref.md5) {
+            verifiedMD5 = expected
+        }
+        return plugin
+    }
+
+    private func resolveFile(_ ref: SpiderRef, _ expected: String, _ job: Job) throws -> Plugin {
+        let http = job.http
         let local = TVBoxUrl.isLocal(ref.url)
         let index = local ? nil : try cacheIndex(ref.url, expected, http)
-        if let index, let hit = cached(index, expected) {
-            _ = try remaining(job)
-            return hit
+        var download: NetResponse?
+        if let index, let entry = Entry(index) {
+            if entry.fresh {
+                if let hit = cached(entry.hash, expected) {
+                    _ = try remaining(job)
+                    return hit
+                }
+            } else if let tag = entry.etag, Self.canRevalidate(http) {
+                let response = try fetch(ref.url, limit: Self.maxBytes, job, etag: tag)
+                if response.code == 304, response.url == ref.url,
+                   response.header("ETag").map({ $0 == tag }) ?? true,
+                   let hit = cached(entry.hash, expected) {
+                    // The server only confirmed the version. Trust the file only after
+                    // rechecking its contents, even if the index was originally fresh.
+                    _ = try remaining(job)
+                    entry.write(to: index)
+                    return hit
+                }
+                if response.ok { download = response }
+            }
         }
-        let bytes = try fetch(ref.url, limit: Self.maxBytes, job)
+        let response = try download ?? fetch(ref.url, limit: Self.maxBytes, job)
+        let bytes = response.body
         if !expected.isEmpty && Self.md5(bytes) != expected { throw TVBoxError("JAR 的 MD5 与配置不符，请更新配置") }
         let hash = Self.digest(bytes)
         let file = directory.appendingPathComponent(hash + ".jar")
@@ -120,7 +172,9 @@ final class JarArchive {
         _ = try remaining(job)
         // Publish the index only after the immutable, validated archive is available.
         if let index {
-            try? Data(hash.utf8).write(to: index, options: .atomic)
+            // Bind a validator to its original endpoint and policy, never a redirect target.
+            let tag = response.code == 200 && response.url == ref.url ? response.header("ETag") : nil
+            Entry(hash: hash, etag: tag).write(to: index)
         } else {
             condition.lock()
             validatedImports.removeAll { $0 == hash }
@@ -165,15 +219,32 @@ final class JarArchive {
         if let scope = http as? TVBoxNet.Scope { try scope.check(address) }
     }
 
-    private func fetch(_ address: String, limit: Int, _ job: Job) throws -> Data {
-        let request = NetRequest(url: address, timeoutMs: try remaining(job), maxBytes: limit, tag: job.tag, loopback: false)
+    private static func canRevalidate(_ http: TVBoxHttp) -> Bool {
+        // Subscription headers override request headers. Never treat a 304
+        // produced by someone else's condition as proof for our cached file.
+        guard let rules = (http as? TVBoxNet.Scope)?.rules else { return true }
+        return !rules.headers.contains { rule in
+            rule.headers.keys.contains { $0.trimmed.lowercased().hasPrefix("if-") }
+        }
+    }
+
+    private func fetch(_ address: String, limit: Int, _ job: Job, etag: String? = nil) throws -> NetResponse {
+        var request = NetRequest(url: address, timeoutMs: try remaining(job), maxBytes: limit, tag: job.tag, loopback: false)
+        if let etag {
+            request.headers["If-None-Match"] = etag
+            request.redirect = false
+        }
         let reply: NetResponse
         do { reply = try job.http.execute(request) }
         catch let e as URLError where e.code == .cancelled { throw CancellationError() }
         _ = try remaining(job)
-        guard reply.ok else { throw TVBoxIOError("获取 JAR 或校验值失败，HTTP \(reply.code)") }
+        // If the endpoint moved or rejects the condition, retry without the tag
+        // under the same deadline and redirect policy as a normal download.
+        guard reply.ok || (etag != nil && [301, 302, 303, 304, 307, 308, 400, 412].contains(reply.code)) else {
+            throw TVBoxIOError("获取 JAR 或校验值失败，HTTP \(reply.code)")
+        }
         guard reply.body.count <= limit else { throw TVBoxError("JAR 或校验文件过大，超过 \(limit / 1024) KB") }
-        return reply.body
+        return reply
     }
 
     /// MD5 is the legacy TVBox integrity check, never a substitute for trust.
@@ -181,8 +252,7 @@ final class JarArchive {
         var value = ref.md5
         if value.isEmpty { return "" }
         if TVBoxUrl.isHttp(value) {
-            try Self.checkAddress(value, job.http)
-            let body = try fetch(value, limit: 4096, job)
+            let body = try fetch(value, limit: 4096, job).body
             let text = String(decoding: body, as: UTF8.self).withoutBOM
             value = text.split(whereSeparator: \.isWhitespace).first?.lowercased() ?? ""
         }
@@ -204,12 +274,40 @@ final class JarArchive {
         return directory.appendingPathComponent(key + ".index")
     }
 
-    private func cached(_ index: URL, _ expected: String) -> Plugin? {
-        guard let info = try? index.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]),
-              info.isRegularFile == true, info.fileSize == 64, let date = info.contentModificationDate,
-              (0..<Self.freshness).contains(-date.timeIntervalSinceNow),
-              let hash = try? String(contentsOf: index, encoding: .ascii),
-              hash.utf8.count == 64, hash.allSatisfy(\.isHexDigit) else { return nil }
+    /// First line stays compatible with existing hash-only indexes. Accept one
+    /// bounded HTTP entity tag, never a wildcard, a list or a header delimiter.
+    private struct Entry {
+        let hash: String
+        let etag: String?
+        let fresh: Bool
+
+        init(hash: String, etag: String?, fresh: Bool = true) {
+            self.hash = hash
+            self.fresh = fresh
+            self.etag = etag.flatMap { value in
+                let text = value.hasPrefix("W/") ? value.dropFirst(2) : value[...]
+                guard value.utf8.count <= 256, text.utf8.count > 2, text.first == "\"", text.last == "\"",
+                      text.dropFirst().dropLast().utf8.allSatisfy({ $0 == 33 || (35...126).contains($0) }) else { return nil }
+                return value
+            }
+        }
+
+        init?(_ index: URL) {
+            guard let info = try? index.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]),
+                  info.isRegularFile == true, (64...321).contains(info.fileSize ?? 0), let date = info.contentModificationDate,
+                  let text = try? String(contentsOf: index, encoding: .ascii) else { return nil }
+            let parts = text.components(separatedBy: "\n")
+            guard parts.count <= 2, let hash = parts.first, hash.utf8.count == 64, hash.allSatisfy(\.isHexDigit) else { return nil }
+            self.init(hash: hash, etag: parts.count == 2 ? parts[1] : nil, fresh: (0..<JarArchive.freshness).contains(-date.timeIntervalSinceNow))
+        }
+
+        func write(to index: URL) {
+            let text = hash + (etag.map { "\n" + $0 } ?? "")
+            try? Data(text.utf8).write(to: index, options: .atomic)
+        }
+    }
+
+    private func cached(_ hash: String, _ expected: String) -> Plugin? {
         let file = directory.appendingPathComponent(hash + ".jar")
         guard let attrs = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
               attrs.isRegularFile == true, let size = attrs.fileSize, size <= Self.maxBytes,

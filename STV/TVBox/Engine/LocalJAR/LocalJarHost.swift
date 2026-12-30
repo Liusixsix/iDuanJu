@@ -4,6 +4,60 @@ import TVAppleRuntime
 import UIKit
 #endif
 
+/// The process has one JVM. Only start the bundled runtime here, never a site's
+/// code. Cancelling a waiter must not cancel another site's startup or retry a
+/// failed JNI_CreateJavaVM in the same process.
+final class JarVMStartup {
+    private enum State { case idle, starting, ready, failed }
+    private let condition = NSCondition()
+    private var state = State.idle
+    private let start: () -> Bool
+
+    init(_ start: @escaping () -> Bool) { self.start = start }
+
+    var isIdle: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return state == .idle
+    }
+
+    func begin() {
+        condition.lock()
+        guard state == .idle else { condition.unlock(); return }
+        state = .starting
+        condition.unlock()
+        let thread = Thread { [self] in
+            let began = ProcessInfo.processInfo.systemUptime
+            let ok = start()
+            JarTiming.record(.vmStart, since: began, success: ok)
+            condition.lock()
+            state = ok ? .ready : .failed
+            condition.broadcast()
+            condition.unlock()
+        }
+        thread.name = "tvbox-jvm-start"
+        thread.stackSize = 8 << 20
+        thread.qualityOfService = .userInitiated
+        thread.start()
+    }
+
+    /// Called on the spider worker. Recheck authorization outside the lock,
+    /// including after the VM becomes available.
+    func wait(check: () throws -> Void) throws {
+        while true {
+            try check()
+            condition.lock()
+            let current = state
+            if current == .starting { _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05)) }
+            condition.unlock()
+            switch current {
+            case .ready: return
+            case .starting: continue
+            case .idle, .failed: throw TVBoxError("本机 JAR 引擎启动失败，请重新启动应用")
+            }
+        }
+    }
+}
+
 /// Gnoix's in-process JSON ABI. No HTTP control endpoint or second device.
 final class LocalJarHost: JarHost {
     typealias Invoke = (String) throws -> String
@@ -17,6 +71,15 @@ final class LocalJarHost: JarHost {
               }) else { return nil }
         return root
     }()
+
+    private static let nativeStartup = JarVMStartup {
+        #if STV_LOCAL_JAR
+        guard let root = resources, !TVAppleRuntimeHasFailed() else { return false }
+        return TVAppleRuntimeEnsureStarted(root.path)
+        #else
+        return false
+        #endif
+    }
 
     static var isAvailable: Bool {
         #if STV_LOCAL_JAR
@@ -74,8 +137,10 @@ final class LocalJarHost: JarHost {
     }
 
     let archive: JarArchive
+    let startup: JarVMStartup?
     let directory: URL
     private let adapter: Invoke?
+    let splitHome: Bool
     let prepareActivity: Bool
     // Queue before SpiderSession starts its timer. Keep a native bound as well
     // for blocking proxy calls and native work that outlives a cancelled task.
@@ -92,11 +157,16 @@ final class LocalJarHost: JarHost {
     private var recent: [(key: String, generation: UUID)] = []
     private var memoryWarning: NSObjectProtocol?
 
-    init(directory: URL, vault: JarQuarkVault = .shared, prepareActivity: Bool = false, invoke: Invoke? = nil) {
+    init(directory: URL, vault: JarQuarkVault = .shared, prepareActivity: Bool = false,
+         startup: JarVMStartup? = nil, splitHome: Bool = false, invoke: Invoke? = nil) {
         self.vault = vault
         self.directory = directory
         archive = JarArchive(directory: directory.appendingPathComponent("archives"))
         adapter = invoke
+        self.splitHome = invoke == nil
+            ? Bundle.main.url(forResource: "split-home-v1", withExtension: nil, subdirectory: "LocalJAR") != nil
+            : splitHome
+        self.startup = invoke == nil ? Self.nativeStartup : startup
         self.prepareActivity = invoke == nil || prepareActivity
         #if STV_LOCAL_JAR
         if invoke == nil {
@@ -150,7 +220,7 @@ final class LocalJarHost: JarHost {
         try check()
         let reply = try (adapter ?? Self.native)(json)
         try check()
-        return try Self.decode(reply)
+        return try Self.decode(reply, directMedia: input["command"] as? String == "directMedia")
     }
 
     /// Even a successful JavaHost envelope may contain a plugin error.
@@ -204,7 +274,15 @@ final class LocalJarHost: JarHost {
         return nil
     }
 
+    // NativeProbe keeps the top-level Java exception even when an HTTP
+    // failure is attached as a cause. A 403 alone is never a retry signal.
+    static let missingEndpoint = TVBoxError("插件未取得完整的站点地址，请稍后再试")
+
     private static func failure(_ code: String, _ message: String, status: Int?) -> TVBoxError {
+        if ["", "plugin_crash", "plugin_message", "source_http"].contains(code),
+           message.contains("IllegalArgumentException: Expected URL scheme 'http' or 'https' but no scheme was found") {
+            return missingEndpoint
+        }
         if let known = knownFailure(code, message, status: status) { return known }
         // Do not display plugin URLs or credentials in a player error.
         let hint = message.isEmpty ? code : message
@@ -215,7 +293,7 @@ final class LocalJarHost: JarHost {
         return TVBoxError("本机 JAR 运行失败，" + String(hint.prefix(180)))
     }
 
-    static func decode(_ raw: String) throws -> String {
+    static func decode(_ raw: String, directMedia: Bool = false) throws -> String {
         guard let obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else {
             throw TVBoxError("本机 JAR 返回格式错误")
         }
@@ -225,6 +303,9 @@ final class LocalJarHost: JarHost {
             if code.lowercased().contains("cancel") { throw CancellationError() }
             throw failure(code, message, status: obj["status"] as? Int)
         }
+        // A directMedia miss is an explicit JSON null after the spider has
+        // already supplied a playback handle. Missing fields remain host errors.
+        if directMedia, obj["result"] is NSNull { throw JarPlayback.noDirectMedia }
         guard let result = obj["result"], !(result is NSNull) else { throw TVBoxError("JAR 站点没有返回结果") }
         if let text = result as? String { return text }
         guard JSONSerialization.isValidJSONObject(result) else { throw TVBoxError("JAR 站点结果格式错误") }
