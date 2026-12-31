@@ -50,6 +50,7 @@ public final class PrepareMedia implements Opcodes {
         }
         if (name.equals("CloudDriveBridge") ? waits != 1 || limits != 1 || probes != 1 : signals != 2)
             throw new IllegalStateException("Unexpected JavaHost media handling in " + name);
+        if (name.equals("CloudDriveBridge")) PrepareProxy.adapt(type, root);
         var out = new ClassWriter(0);
         type.accept(out);
         Files.write(root.resolve(path), out.toByteArray());

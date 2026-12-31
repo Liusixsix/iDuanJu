@@ -137,7 +137,7 @@ public final class TestMediaReady {
     }
 
     /** Optional host integration uses only JavaHost's own 127.0.0.1 listener. */
-    private static void loopback() throws Exception {
+    private static void loopback(boolean idle) throws Exception {
         try (var bridge = new CloudDriveBridge(Path.of("."))) {
             var probes = new AtomicInteger();
             bridge.setDriveProxy((params, path, headers) -> {
@@ -160,6 +160,15 @@ public final class TestMediaReady {
                 var result = new JSONObject(extract.get(2, TimeUnit.SECONDS));
                 check(result.getString("url").equals(MEDIA) && result.getLong("length") == 16);
             } finally { extract.cancel(true); }
+            if (idle) {
+                var listener = CloudDriveBridge.class.getDeclaredField("server");
+                listener.setAccessible(true);
+                check(listener.get(bridge) != null);
+                Thread.sleep(32_000);
+                check(listener.get(bridge) == null);
+                check(bridge.recoverProxy(local) != null && listener.get(bridge) != null);
+                System.out.println("Timed listener retirement and same-session recovery passed");
+            }
         } finally { CloudDriveBridge.closeStandardPort(); }
     }
 
@@ -175,8 +184,8 @@ public final class TestMediaReady {
         diagnostic(-1, "", false, null);
         try { exerciseWait(); } finally { HttpDiagnostics.captureMedia(false); }
         System.out.println("Early capture, timeout, interruption and both response notifications passed");
-        if (args.length == 1 && "--loopback".equals(args[0])) {
-            loopback();
+        if (args.length >= 1 && "--loopback".equals(args[0])) {
+            loopback(args.length == 2 && "--idle".equals(args[1]));
             System.out.println("Loopback capability, second probe and direct media passed");
         }
     }

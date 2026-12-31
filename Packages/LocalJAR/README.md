@@ -8,7 +8,7 @@
 
 - 默认真机版本为 arm64、iOS 17+。预构建脚本下载 [AppleRuntime-ios.tar.gz](https://github.com/oilycn/Gnoix-TvboxRuntimePlugin/releases/tag/v1.0.0)，存入忽略目录 `third_party/jar-ios/`。每次先验证固定的 SHA-256。缺失或校验失败会停止构建。
 - 离线构建时可预放同名文件，或向 xcodebuild 传入 `IDJ_JAR_ARCHIVE=/绝对路径/AppleRuntime-ios.tar.gz`。更新运行时需同时核对摘要、JNI 入口、JavaHost 请求格式、包内资源与授权说明，参见 [NOTICE](NOTICE)。
-- 分步首页、DEX 索引、直连回放、媒体通知和文件权限兼容使用 JDK 17 或更高版本编译本地 `JavaHost` 目录的适配代码，只更新构建副本中的请求处理、媒体通知和按需类加载流程，原始运行时压缩包保持不变。可用 `JAVA_HOME` 指定 JDK。找不到兼容的编译器或上游 JavaHost 摘要不符时，保留原生合并首页流程和原始加载器。构建标记 `LocalJAR/split-home-v1` 与包中 host.jar 摘要匹配时，仍沿用原转换器的类缓存。
+- 分步首页、DEX 索引、直连回放、按需代理、媒体通知和文件权限兼容使用 JDK 17 或更高版本编译本地 `JavaHost` 目录的适配代码，只更新构建副本中的请求处理、代理生命周期、媒体通知和按需类加载流程，原始运行时压缩包保持不变。可用 `JAVA_HOME` 指定 JDK。找不到兼容的编译器或上游 JavaHost 摘要不符时，保留原生合并首页流程和原始加载器。构建标记 `LocalJAR/split-home-v1` 与包中 host.jar 摘要匹配时，仍沿用原转换器的类缓存。
 - 静态链接的 OpenJDK 在读取虚拟机参数前就会根据主程序路径查找系统模块。必须保留 `STV.app/lib/lib/modules` 和 `STV.app/JavaHost/host.jar`。将它们放入 `STV.app/LocalJAR/` 会导致虚拟机启动失败并退出整个应用。该子目录只保留版本、构建标记和许可文件。
 - 模拟器自动排除引擎。在真机命令中追加 `IDJ_JAR=NO` 可构建不带 JAR 的 iOS 16+ 版本。不要对带引擎的可执行文件额外 strip 导出符号，JNI 依赖按名称查找。
 - 上游更新后重新运行 `scripts/check-tvbox-upstream.sh`，确认 XcodeGen 的 include 和局域网用途描述仍在。若上游提高最低系统版本，调整本目录中的最低版本设置。
@@ -26,6 +26,13 @@ JAR 在应用进程内执行，可以读写应用数据和自行联网。应用�
 - 支持普通 JAR 和包含 classes.dex 的归档，单个文件不超过 20 MiB。站点级 jar 优先，未配置则使用全局 spider。解析和下载由 TVBox 引擎处理。带 MD5 的引用会额外校验。使用缓存时会再核对内容。
 - 支持首页、分类与筛选、搜索、详情、播放地址、部分站点动作和标准 /proxy 的缓冲媒体响应。本机代理只转交给对应配置、已就绪且仍有权限的站点。无法保证 Android 专用组件、依赖特定本机库或需要交互登录的站点可用。
 - 此 JavaHost 没有提供独立的 jsonExt / jsonExtMix 解析器或 liveContent 直播接口。不要将它们与 type 3 点播站点混淆。
+
+## 按需代理和播放期间的负载
+
+- JavaHost 在站点请求本地地址、设置服务或标准端口时才启动相应监听。普通公网直链跳过回环健康检查。仍由原有路由完成地址改写、站点隔离和令牌校验。
+- 成功提取网盘直链后，若该监听只处理过临时探测，30 秒后关闭空闲监听及工作线程。新地址会使旧的回收任务失效。已有真实代理传输、配置文件或登录服务的监听保留到会话关闭，避免暂停或拖动进度时中断。保留虚拟机、站点状态、转换缓存和登录凭证。
+- 同一监听短时间内复用成功的健康检查，重建间隔至少 3 秒。正在传输或处理设置时不强制重建。只在构建副本的 OpenJDK `Net.o` 中处理接收连接连续中止的情况。连续 3 次 `ECONNABORTED` 后等待 40 毫秒并返回 `EAGAIN`，让 Java NIO 重新检查取消或关闭。原包和其他模块的系统调用不变。
+- `prepare-accept.sh` 校验对象摘要和修改前后的外部符号。升级运行时后需复核目标对象及其调用路径。
 
 ## 加载与排查
 
@@ -87,7 +94,9 @@ jar --create --file "$fixture/Offline.jar" --no-manifest --date=2020-01-01T00:00
 ```sh
 bash Packages/LocalJAR/JavaHost/Tests/test-index.sh
 bash Packages/LocalJAR/JavaHost/Tests/test-replay.sh
-bash Packages/LocalJAR/JavaHost/Tests/test-media.sh --loopback
+bash Packages/LocalJAR/JavaHost/Tests/test-media.sh --loopback --idle
+bash Packages/LocalJAR/JavaHost/Tests/test-proxy.sh
+bash Packages/LocalJAR/JavaHost/Tests/test-accept.sh
 ```
 
-测试只用自制样本，覆盖单双 DEX、损坏缓存、并发访问、依赖详情的播放方法、看似直连但替换地址的插件、登录变化、会话重建及媒体唤醒。回放与带 `--loopback` 的媒体测试会使用本机回环端口，不需要第三方订阅。
+测试只用自制样本，覆盖单双 DEX、损坏缓存、并发访问、依赖详情的播放方法、看似直连但替换地址的插件、登录变化、会话重建及媒体唤醒。代理测试覆盖直连、旧端口冲突、重建限频以及传输中切集与暂停。加上 `--idle` 会等待 32 秒核验自动回收及同会话重新绑定。原生测试在 Mac 上模拟连接中止和恢复。回放、代理与带 `--loopback` 的媒体测试会使用本机回环端口，不需要第三方订阅。

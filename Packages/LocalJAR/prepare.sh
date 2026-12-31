@@ -45,9 +45,16 @@ else
     verify "$archive"
 fi
 runtime="$dir/iphoneos"
-if [[ ! -e "$dir/$digest.ready" || ! -s "$runtime/lib/libTVAppleRuntime.a" ]]; then
+# Rebuild the local object from pristine input on policy changes. Never
+# patch the downloadable archive or patch a previously edited object twice.
+stamp="$dir/$digest.nio-ready"
+policy=$(cat "$base/NioAccept.c" "$base/prepare-accept.sh" | shasum -a 256 | cut -d' ' -f1)
+if [[ ! -s "$runtime/lib/libTVAppleRuntime.a" || "$(cat "$stamp" 2>/dev/null || true)" != "$policy" ]]; then
+    : > "$stamp"
+    if [[ -f "$dir/$digest.ready" ]]; then unlink "$dir/$digest.ready"; fi
     COPYFILE_DISABLE=1 tar -xzf "$archive" -C "$dir" --exclude='._*' iphoneos
-    touch "$dir/$digest.ready"
+    bash "$base/prepare-accept.sh" "$runtime/lib/libTVAppleRuntime.a"
+    printf '%s\n' "$policy" > "$stamp"
 fi
 for name in lib/lib/modules JavaHost/host.jar JavaHost/apple-bindings.jar; do
     [[ -s "$runtime/Resources/$name" ]] || { echo "error: Missing $name"; exit 1; }

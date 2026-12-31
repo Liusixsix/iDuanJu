@@ -35,7 +35,8 @@ classpath="$host/host.jar:$host/apple-bindings.jar:$host/lib/*"
 "$bin/javac" --release 17 -proc:none -encoding UTF-8 -cp "$classpath" -d "$work" \
     "$source/PluginSession.java" "$source/IOSFileMode.java" "$source/PrepareLoader.java" \
     "$source/DexIndexCache.java" "$source/LazyDexArchive.java" \
-    "$source/DirectPlayer.java" "$source/MediaReady.java" "$source/PrepareMedia.java"
+    "$source/DirectPlayer.java" "$source/MediaReady.java" "$source/PrepareMedia.java" \
+    "$source/ProxyPolicy.java" "$source/PrepareProxy.java"
 "$bin/java" -cp "$work:$classpath" PrepareLoader "$host/host.jar" "$work"
 "$bin/java" -cp "$work:$classpath" PrepareMedia "$host/host.jar" "$work"
 "$bin/jar" --update --file "$host/host.jar" --date=2020-01-01T00:00:00Z \
