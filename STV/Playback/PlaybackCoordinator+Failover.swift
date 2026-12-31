@@ -453,7 +453,7 @@ extension PlaybackCoordinator {
             } catch {
                 guard activation == token, !(error is CancellationError) else { return }
                 // Resolving failed (dead line, parser down): the same episode on another line may be fine.
-                if error.verifyTarget == nil, switchLine(after: i) { return }
+                if !(error is JarHistoryIssue), error.verifyTarget == nil, switchLine(after: i) { return }
                 errors[i] = (error as NSError).domain == NSURLErrorDomain ? Self.failureText(error) : error.localizedDescription
                 verifyTargets[i] = error.verifyTarget
                 cancelPiPHandover()

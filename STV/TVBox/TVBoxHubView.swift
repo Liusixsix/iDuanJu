@@ -59,10 +59,10 @@ struct TVBoxHubView: View {
             .sheet(isPresented: $picking) { if let repo = s.repo { picker(repo, s) } }
             .sheet(item: $hub.jarSettings) { JarSettingsView(panel: $0) }
             .tvboxTrustDialog($asking)
-            .tvboxJarDialog($authorizing, site: authorizationSite) { shown, target in
+            .tvboxJarDialog($authorizing, site: authorizationSite) { shown, target, remember in
                 let current = Subject(store, hub: hub, adult: gate.unlocked)
                 hub.authorizeAndPick(target, shown: shown, current: current.repo, selected: current.site) {
-                    store.setJarAllowed(shown, true)
+                    store.setJarAllowed(shown, true, remember: remember)
                     return store.activeRepo
                 }
             }
@@ -145,7 +145,7 @@ struct TVBoxHubView: View {
 
     private func trustBanner(_ repo: TVBoxRepo) -> some View {
         let message = repo.trusted
-            ? "「\(repo.name)」本次尚未启用 JAR，重启应用后需重新授权"
+            ? "「\(repo.name)」需要单独授权才能运行 JAR"
             : "「\(repo.name)」包含代码，请确认来源可靠后再信任"
         return Button { requestAccess(repo) } label: {
             HStack(spacing: 10) {
@@ -279,9 +279,9 @@ struct VodBlocked: View {
         case .trust:
             HubState("\(kind.badge) 站点尚未启用", systemImage: "shield.lefthalf.filled", message: "这个站点的代码需要你先信任「\(repo.name)」才会运行。", actionTitle: "信任配置", action: onTrust)
         case .jarAuthorization:
-            HubState("本次尚未启用 JAR", systemImage: "lock.shield", message: "「\(repo.name)」已信任。运行 JAR 需单独授权，重启应用后自动关闭。", actionTitle: "查看授权", action: onTrust)
+            HubState("需要授权运行 JAR", systemImage: "lock.shield", message: "「\(repo.name)」已信任。可选择仅本次允许或在本机记住授权。", actionTitle: "查看授权", action: onTrust)
         case .jarManual:
-            HubState("本站需要手动加载", systemImage: "cpu", message: "本次已允许运行 JAR。如果此前加载本站时应用异常退出，请切换站点。", actionTitle: "加载本站", action: onTrust)
+            HubState("本站需要手动加载", systemImage: "cpu", message: "已授权运行 JAR，点按后才会加载站点。", actionTitle: "加载本站", action: onTrust)
         case .jarUnavailable:
             HubState("本机 JAR 引擎不可用", systemImage: "cpu", message: LocalJarHost.unavailableReason, actionTitle: "查看配置") { Router.push(.tvboxConfig) }
         case .python:

@@ -15,7 +15,7 @@ enum SiteBlock: Equatable {
         case .unsupported: return "不支持的类型"
         case .trust: return "需要信任配置"
         case .jarUnavailable: return LocalJarHost.unavailableReason
-        case .jarAuthorization: return "本次尚未启用 JAR"
+        case .jarAuthorization: return "需要授权运行 JAR"
         case .jarManual: return "需要手动加载本站"
         case .python: return PythonRuntime.missingMessage
         }
@@ -272,30 +272,43 @@ struct KeptPages<Key: Hashable, Page: View>: View {
 
 // MARK: - Dialogs
 
+extension TVBoxRepo {
+    func jarConsentMessage(site: TVBoxSiteRef?) -> String {
+        let confirm = LocalJarAuthorization.requiresConfirmation(id, config: config)
+        let warning = confirm ? "JAR 有变化或上次运行异常，请核实来源后重新授权。\n\n" : ""
+        let hint = site.map { "\n\n选择加载会立即运行「\($0.site.name)」的站点代码。" } ?? ""
+        return "\(warning)「\(name)」的 JAR 可使用本应用的权限读写数据、访问网络。只授权可靠来源。\n\n记住授权仅对本机的这份配置生效。JAR 变化或运行异常后需重新确认，可在配置中撤销。\(hint)"
+    }
+}
+
 extension View {
     /// Configuration trust permits script sites. Running JARs locally always requires a second decision.
     func tvboxJarDialog(_ repo: Binding<TVBoxRepo?>, site: TVBoxSiteRef? = nil,
-                        load: ((TVBoxRepo, TVBoxSiteRef) -> Void)? = nil) -> some View {
+                        load: ((TVBoxRepo, TVBoxSiteRef, Bool) -> Void)? = nil) -> some View {
         let r = repo.wrappedValue
-        let cold = r != nil && LocalJarHost.isAvailable && LocalJarHost.shared.startup?.isIdle == true
         let target = load == nil ? nil : site
-        let hint = target.map { "\n\n选择加载本站后，会立即运行「\($0.site.name)」的站点代码。" }
-            ?? (cold ? "\n\n预热只启动内置 Java 引擎，不会下载或运行站点代码。" : "")
-        return dsDialog("本次允许在本机运行 JAR？", isPresented: Binding(get: { repo.wrappedValue != nil }, set: { if !$0 { repo.wrappedValue = nil } }),
-                        message: "「\(r?.name ?? "")」的 JAR 可使用本应用的权限读写数据、访问网络。只授权可靠来源。\n\n如果上次运行 JAR 时应用异常退出，再次使用该引擎可能导致应用再次退出。\n\n授权仅限本次运行，重启应用后需重新开启。\(hint)") {
-            let allow = DSDialogAction(title: target == nil ? "仅本次允许" : "仅授权，暂不加载",
-                                       role: cold || target != nil ? .normal : .primary, disabled: { !LocalJarHost.isAvailable }) {
-                if let r { TVBoxStore.shared.setJarAllowed(r, true) }
+        return dsDialog("允许在本机运行 JAR？", isPresented: Binding(get: { repo.wrappedValue != nil }, set: { if !$0 { repo.wrappedValue = nil } }),
+                        message: r?.jarConsentMessage(site: target)) {
+            guard let r else { return [.cancel()] }
+            let allow = DSDialogAction(title: target == nil ? "仅本次允许" : "仅本次授权，暂不加载",
+                                       role: target == nil ? .primary : .normal, disabled: { !LocalJarHost.isAvailable }) {
+                let store = TVBoxStore.shared
+                if let target {
+                    guard let current = store.repos.first(where: { $0.id == r.id }),
+                          store.visibleSites(current, adult: SourceGate.shared.unlocked).contains(target) else { return }
+                }
+                store.setJarAllowed(r, true)
             }
-            if let r, let target, let load {
-                return [.primary("本次允许并加载本站", disabled: { !LocalJarHost.isAvailable }) {
-                    load(r, target)
-                }, allow, .cancel("暂不")]
+            if let target, let load {
+                return [.primary("仅本次允许并加载本站", disabled: { !LocalJarHost.isAvailable }) {
+                    load(r, target, false)
+                }, DSDialogAction(title: "记住授权并加载本站", disabled: { !LocalJarHost.isAvailable }) {
+                    load(r, target, true)
+                }, allow, .cancel()]
             }
-            guard cold else { return [.cancel("暂不"), allow] }
-            return [.primary("本次允许并预热引擎", disabled: { !LocalJarHost.isAvailable }) {
-                if let r { TVBoxStore.shared.setJarAllowed(r, true, prewarm: true) }
-            }, allow, .cancel("暂不")]
+            return [allow, DSDialogAction(title: "记住授权", disabled: { !LocalJarHost.isAvailable }) {
+                TVBoxStore.shared.setJarAllowed(r, true, remember: true)
+            }, .cancel()]
         }
     }
 
@@ -318,6 +331,6 @@ private func trustMessage(_ r: TVBoxRepo) -> String {
     let what = parts.joined(separator: "、").nonEmptyOr("扩展解析或直播脚本")
     let hasScripts = counts[.js] != nil || counts[.py] != nil || r.config.lives.contains { $0.kind == .js || $0.kind == .py }
     let scripts = hasScripts ? "信任后，JS 或 Python 脚本可在本机运行。" : ""
-    let jar = r.hasJar ? "\n\nJAR 可使用本应用的权限。每次启动应用后都需单独授权，信任配置不会开启 JAR。" : ""
+    let jar = r.hasJar ? "\n\nJAR 可使用本应用的权限。信任配置后，运行 JAR 还需单独授权。" : ""
     return "这份配置包含\(what)。\(scripts)请只信任来源可靠的配置。\(jar)\n\n暂不信任仍可使用无需脚本的采集接口和直播列表。"
 }

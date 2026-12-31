@@ -294,6 +294,10 @@ struct ErrorStateView: View {
         return (t.source == .huangguo || t.source.pluginID != nil) ? "需要验证" : "需要站点验证（自动验证未通过）"
     }
     var body: some View {
+        if let issue = error as? JarHistoryIssue { JarHistoryPrompt(issue: issue, retry: retry) }
+        else { standardError }
+    }
+    private var standardError: some View {
         VStack(spacing: 0) {
             DSEmptyState(title, systemImage: error.verifyTarget == nil ? "wifi.exclamationmark" : "shield.lefthalf.filled", message: error.localizedDescription)
                 .padding(.bottom, -22)

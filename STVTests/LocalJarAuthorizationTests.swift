@@ -177,3 +177,83 @@ final class LocalJarAuthorizationTests: XCTestCase {
         XCTAssertFalse(LocalJarAuthorization.isAllowed(repo.id, config: repo.config))
     }
 }
+
+extension LocalJarAuthorizationTests {
+    private func grantFolder() -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    func testRememberingRequiresExplicitChoiceAndPersistsOnlyDigests() throws {
+        let root = grantFolder(), config = fixture(), id = "my-private-subscription"
+        let signature = LocalJarAuthorization.fingerprint(config)
+        let key = LocalJarAuthorization.digest(config.spider)
+        let jar = String(repeating: "1", count: 64) + ".jar"
+        let first = JarGrantStore(root: root)
+        first.set(id, signature: signature, remember: false)
+        XCTAssertTrue(first.allowed(id, signature: signature))
+        XCTAssertFalse(JarGrantStore(root: root).allowed(id, signature: signature))
+        first.set(id, signature: signature, remember: true)
+        try first.verify(id, signature: signature, key: key, filename: jar)
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).first)
+        let saved = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+        XCTAssertFalse(file.lastPathComponent.contains(id))
+        XCTAssertFalse(saved.contains(id))
+        XCTAssertFalse(saved.contains("test.example"))
+        XCTAssertTrue(saved.contains(jar))
+        let next = JarGrantStore(root: root)
+        XCTAssertTrue(next.allowed(id, signature: signature, remembered: true))
+        XCTAssertFalse(next.allowed("other", signature: signature))
+        XCTAssertFalse(next.allowed(id, signature: "changed"))
+        try next.verify(id, signature: signature, key: key, filename: jar)
+        XCTAssertThrowsError(try next.verify(id, signature: signature, key: key, filename: "other.jar"))
+        XCTAssertTrue(next.requiresConfirmation(id, signature: signature))
+        XCTAssertFalse(JarGrantStore(root: root).allowed(id, signature: signature))
+        next.set(id, signature: signature, remember: true)
+        next.set(id, signature: nil, remember: false)
+        XCTAssertFalse(JarGrantStore(root: root).allowed(id, signature: signature))
+    }
+
+    func testOverlappingCallsAndCrashMarkersAreScopedToOneGrant() throws {
+        let root = grantFolder(), store = JarGrantStore(root: root)
+        func restored(_ id: String = "a") -> Bool { JarGrantStore(root: root).allowed(id, signature: "sig") }
+        for id in ["a", "b"] { store.set(id, signature: "sig", remember: true) }
+        let end1 = try store.enter("a", signature: "sig")
+        let end2 = try store.enter("a", signature: "sig")
+        XCTAssertFalse(restored())
+        XCTAssertTrue(restored("b"))
+        XCTAssertTrue(JarGrantStore(root: root).requiresConfirmation("a", signature: "sig"))
+        try store.verify("a", signature: "sig", key: "key", filename: "hash.jar")
+        end2(false)
+        XCTAssertFalse(restored())
+        end1(false)
+        XCTAssertTrue(restored())
+        let old = try store.enter("a", signature: "sig")
+        store.set("a", signature: "sig", remember: true)
+        let current = try store.enter("a", signature: "sig")
+        old(false)
+        XCTAssertFalse(restored())
+        current(true)
+        XCTAssertFalse(restored())
+        XCTAssertTrue(store.requiresConfirmation("a", signature: "sig"))
+        XCTAssertTrue(restored("b"))
+    }
+
+    func testReconcileDropsChangedAndRemovedConfigurationsAndRejectsBrokenRecords() throws {
+        let root = grantFolder(), first = JarGrantStore(root: root)
+        for id in ["a", "b", "c"] { first.set(id, signature: "sig", remember: true) }
+        let second = JarGrantStore(root: root)
+        second.reconcile(["a": "new", "b": "sig"])
+        let next = JarGrantStore(root: root)
+        XCTAssertFalse(next.allowed("a", signature: "sig"))
+        XCTAssertTrue(next.allowed("b", signature: "sig"))
+        XCTAssertFalse(next.allowed("c", signature: "sig"))
+        let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        XCTAssertEqual(files.count, 1)
+        try Data([0, 42]).write(to: XCTUnwrap(files.first))
+        let broken = JarGrantStore(root: root)
+        XCTAssertFalse(broken.allowed("b", signature: "sig"))
+        XCTAssertTrue(broken.requiresConfirmation("b", signature: "sig"))
+    }
+}

@@ -377,7 +377,7 @@ struct JarConversionCache {
     }
 
     @MainActor private func prepare(host: LocalJarHost, jar: URL, api: String, source: String, config: TVBoxConfig, repoID: String,
-                                    check: @escaping () throws -> Void) async {
+                                    authorization: LocalJarAuthorization.Verifier, check: @escaping () throws -> Void) async {
         guard let initial = Self.budget, Self.budgets[directory] != nil || Self.budgets.count < 64 else { return }
         var progress = Self.budgets[directory] ?? Progress()
         guard progress.begin(api) else { return }
@@ -414,7 +414,7 @@ struct JarConversionCache {
                     var request = input
                     request["from"] = offset
                     request["batch"] = batch
-                    return try LocalJarHost.convertAhead(request)
+                    return try authorization.run { try LocalJarHost.convertAhead(request) }
                 }
                 let duration = ProcessInfo.processInfo.systemUptime - start
                 Self.totalTime += duration
@@ -440,12 +440,12 @@ struct JarConversionCache {
     #endif
 
     func schedule(host: LocalJarHost, jar: URL, api: String, source: String, config: TVBoxConfig, repoID: String,
-                  check: @escaping () throws -> Void) {
+                  authorization: LocalJarAuthorization.Verifier, check: @escaping () throws -> Void) {
         #if STV_LOCAL_JAR
         guard host === LocalJarHost.shared, let pick = Pick(repoID: repoID, source: source, api: api) else { return }
         Task { @MainActor in
             Self.scheduler.submit(pick, directory: directory) {
-                await prepare(host: host, jar: jar, api: api, source: source, config: config, repoID: repoID, check: check)
+                await prepare(host: host, jar: jar, api: api, source: source, config: config, repoID: repoID, authorization: authorization, check: check)
             }
         }
         #endif

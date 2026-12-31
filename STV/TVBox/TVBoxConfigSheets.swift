@@ -225,19 +225,29 @@ struct TVBoxJarSection: View {
             }
             .accessibilityIdentifier("tvbox.jar.status")
             if let repo, repo.hasJar {
-                DSToggleRow("本次允许此配置运行 JAR", isOn: Binding(
+                DSToggleRow("允许此配置运行 JAR", isOn: Binding(
                     get: { repo.jarAllowed },
                     set: { on in
                         if on { authorizing = repo }
                         else { TVBoxStore.shared.setJarAllowed(repo, false) }
                     }
-                ), icon: "lock.shield", subtitle: repo.trusted ? "重启应用后自动关闭" : "请先信任当前配置")
+                ), icon: "lock.shield", subtitle: permissionNote(repo))
                 .disabled(!repo.jarAllowed && (!repo.trusted || !available))
                 .accessibilityIdentifier("tvbox.jar.allow")
             }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("tvbox.jar")
+    }
+
+    private func permissionNote(_ repo: TVBoxRepo) -> String {
+        guard repo.trusted else { return "请先信任当前配置" }
+        if repo.jarAllowed {
+            return LocalJarAuthorization.isRemembered(repo.id, config: repo.config)
+                ? "本机已记住授权，关闭可撤销" : "仅本次有效，重启后需重新授权"
+        }
+        return LocalJarAuthorization.requiresConfirmation(repo.id, config: repo.config)
+            ? "JAR 有变化或上次运行异常，请重新确认" : "可选择仅本次允许或记住授权"
     }
 
     private var footer: String {

@@ -45,9 +45,26 @@ struct TVBoxProvider: SiteProvider {
         PluginOut.unique(items.filter { !$0.folder && $0.action.isEmpty }.map(\.series)) { $0.id }
     }
 
-    func detail(_ s: HGSeries) async throws -> HGSeriesDetail {
+    private func withAccess<T>(_ body: () async throws -> T) async throws -> T {
         try await gate()
-        var d = try await TVBoxStore.engine.detail(uid, s.seriesId, preparePlayback: true)
+        guard TVBoxStore.engine.site(uid)?.site.kind == .jar else { return try await body() }
+        let issue = try await JarHistoryIssue.current(uid)
+        try Task.checkCancellation()
+        guard issue.allowed else { throw issue }
+        do { return try await body() }
+        catch {
+            // Invalidating a changed archive can cancel the engine's worker
+            // while the foreground caller is still waiting for a result.
+            guard !Task.isCancelled, !issue.allowed,
+                  LocalJarAuthorization.requiresConfirmation(issue.repo.id, config: issue.repo.config),
+                  let current = try? await JarHistoryIssue.current(uid), issue.matches(current),
+                  !Task.isCancelled, !current.allowed else { throw error }
+            throw current
+        }
+    }
+
+    func detail(_ s: HGSeries) async throws -> HGSeriesDetail {
+        var d = try await withAccess { try await TVBoxStore.engine.detail(uid, s.seriesId, preparePlayback: true) }
         if let ref = TVBoxStore.engine.site(uid), ref.site.kind == .jar {
             JarQuarkSession.track(s.id, in: ref.repo.id)
         }
@@ -56,8 +73,7 @@ struct TVBoxProvider: SiteProvider {
     }
 
     func resolve(_ s: HGSeries, _ ep: HGEpisode) async throws -> HGResolvedVideo {
-        try await gate()
-        return try await TVBoxStore.engine.resolve(uid, ep)
+        try await withAccess { try await TVBoxStore.engine.resolve(uid, ep) }
     }
 }
 

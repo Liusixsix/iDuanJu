@@ -763,7 +763,9 @@ struct PlayerScreen: View {
                     showOSD(fill ? "画面：铺满全屏" : "画面：完整自适应")
                 }
             )
-            if co.readyIndex != i, let error = co.errors[i] {
+            if co.readyIndex != i, co.current == i, let issue = JarHistoryIssue.playback(series.source, message: co.errors[i]) {
+                JarHistoryPrompt(issue: issue, canContinue: { co.current == i && co.readyIndex != i }) { co.retry(i) }
+            } else if co.readyIndex != i, let error = co.errors[i] {
                 PlayerErrorCard(message: error, canVerify: co.verifyTargets[i] != nil,
                                 hasLines: co.lines.count > 1 || (co.streams[i]?.count ?? 0) > 1,
                                 onVerify: { verifyTarget = co.verifyTargets[i] },

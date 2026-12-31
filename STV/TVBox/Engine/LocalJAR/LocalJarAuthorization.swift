@@ -1,16 +1,19 @@
 import Foundation
 import CryptoKit
 
-/// Grants are process-local. Neither a saved v1 grant, a restored history item nor
-/// relaunch after a native crash may start Java until the user explicitly opts in.
+/// Restoring a permission never loads a JAR. Ignore legacy defaults and
+/// never infer execution permission from trust, a history row or a backup.
 enum LocalJarAuthorization {
-    private static let lock = NSLock()
+    private static let store = JarGrantStore(root: FileManager.default.urls(for: .applicationSupportDirectory,
+        in: .userDomainMask)[0].appendingPathComponent("LocalJARGrants-v2", isDirectory: true)) { id in
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .localJarGrantInvalidated, object: id)
+        }
+    }
 
     static func digest(_ value: String) -> String {
         Bytes.hex(Array(SHA256.hash(data: Data(value.utf8))))
     }
-
-    private static var grants: [String: [String: String]] = [:] // protected by lock
 
     static func fingerprint(_ config: TVBoxConfig) -> String {
         func canonical(_ raw: String) -> String {
@@ -32,18 +35,23 @@ enum LocalJarAuthorization {
     }
 
     static func isAllowed(_ repoID: String, config: TVBoxConfig) -> Bool {
-        lock.lock()
-        let stored = grants[repoID]?["config"]
-        lock.unlock()
-        guard let stored, !stored.isEmpty else { return false }
-        return stored == fingerprint(config)
+        store.allowed(repoID, signature: fingerprint(config))
     }
 
-    static func setAllowed(_ allowed: Bool, for repoID: String, config: TVBoxConfig) {
-        let grant = allowed ? ["config": fingerprint(config)] : nil
-        lock.lock()
-        grants[repoID] = grant
-        lock.unlock()
+    static func isRemembered(_ repoID: String, config: TVBoxConfig) -> Bool {
+        store.allowed(repoID, signature: fingerprint(config), remembered: true)
+    }
+
+    static func requiresConfirmation(_ repoID: String, config: TVBoxConfig) -> Bool {
+        store.requiresConfirmation(repoID, signature: fingerprint(config))
+    }
+
+    static func reconcile(_ trusted: [String: TVBoxConfig]) {
+        store.reconcile(trusted.mapValues(fingerprint))
+    }
+
+    static func setAllowed(_ allowed: Bool, for repoID: String, config: TVBoxConfig, remember: Bool = false) {
+        store.set(repoID, signature: allowed ? fingerprint(config) : nil, remember: remember)
         JarQuarkSession.invalidate(repoID, accountChanged: false)
     }
 
@@ -60,30 +68,27 @@ enum LocalJarAuthorization {
             urlKey = digest(SpiderRef.parse(source).url)
         }
 
+        var allowed: Bool { repo.trusted && store.allowed(repo.id, signature: signature) }
+        var remembered: Bool { repo.trusted && store.allowed(repo.id, signature: signature, remembered: true) }
+
         func check(file: URL? = nil) throws {
-            try LocalJarAuthorization.verify(self, file: file)
+            guard repo.trusted else { throw TVBoxError("请先信任当前配置并允许本机运行 JAR") }
+            try store.verify(repo.id, signature: signature, key: urlKey, filename: file?.lastPathComponent)
+        }
+
+        func enter() throws -> (Bool) -> Void {
+            guard repo.trusted else { throw TVBoxError("请先信任当前配置并允许本机运行 JAR") }
+            return try store.enter(repo.id, signature: signature)
+        }
+
+        func run<T>(_ body: () throws -> T) throws -> T {
+            let finish = try enter()
+            defer { finish(false) }
+            return try body()
         }
     }
 
     static func verify(_ repo: RepoRuntime, source: String, file: URL? = nil) throws {
         try Verifier(repo, source: source).check(file: file)
-    }
-
-    /// Pin the first verified bytes at each URL for the duration of this grant.
-    /// Includes mutable URLs and imports with no checksum in the configuration.
-    private static func verify(_ verifier: Verifier, file: URL?) throws {
-        let repo = verifier.repo, signature = verifier.signature, urlKey = verifier.urlKey
-        lock.lock()
-        defer { lock.unlock() }
-        guard repo.trusted, !signature.isEmpty, var grant = grants[repo.id],
-              grant["config"] == signature else { throw TVBoxError("请先信任当前配置并允许本机运行 JAR") }
-        guard let file else { return }
-        // JarArchive returns a content-addressed filename after verifying its bytes.
-        if let pinned = grant[urlKey] {
-            guard pinned == file.lastPathComponent else { throw TVBoxError("JAR 文件已变更，请核实来源后关闭并重新启用本机 JAR") }
-        } else {
-            grant[urlKey] = file.lastPathComponent
-            grants[repo.id] = grant
-        }
     }
 }

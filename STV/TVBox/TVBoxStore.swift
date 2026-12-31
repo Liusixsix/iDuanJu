@@ -135,10 +135,15 @@ final class TVBoxStore: ObservableObject {
     private var pending: Task<Void, Never>?
     private var speed: Task<Void, Never>?
     private var observer: NSObjectProtocol?
+    private var jarObserver: NSObjectProtocol?
 
     private init() {
         observer = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.flush() }
+        }
+        jarObserver = NotificationCenter.default.addObserver(forName: .localJarGrantInvalidated, object: nil, queue: .main) { [weak self] note in
+            guard let id = note.object as? String else { return }
+            MainActor.assumeIsolated { self?.jarInvalidated(id) }
         }
         Task { await boot() }
     }
@@ -185,10 +190,13 @@ final class TVBoxStore: ObservableObject {
 
     nonisolated private static func read() -> Stored {
         var out = Stored()
+        var complete = false
         let fm = FileManager.default
         if let data = try? Data(contentsOf: stateFile) {
-            if let o = LenientJson.objectOrNull(String(decoding: data, as: UTF8.self)) { out.state = TVBoxState.fromJSON(o) }
-            else { try? fm.moveItem(at: stateFile, to: stateFile.appendingPathExtension("bad")) }
+            if let o = LenientJson.objectOrNull(String(decoding: data, as: UTF8.self)) {
+                out.state = TVBoxState.fromJSON(o)
+                complete = J.int(o["v"]) == TVBoxState.version && o.optJSONArray("repos")?.count == out.state.repos.count
+            } else { try? fm.moveItem(at: stateFile, to: stateFile.appendingPathExtension("bad")) }
         } else {
             let v1 = fm.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("tvbox_store_v1.json")
             var old = (try? Data(contentsOf: v1)).flatMap { LenientJson.objectOrNull(String(decoding: $0, as: UTF8.self)) }
@@ -200,12 +208,18 @@ final class TVBoxStore: ObservableObject {
                 out.watches = m.watches
                 do {
                     try write(stateFile, Data(m.state.toJSON().toString().utf8))
+                    complete = !m.state.repos.isEmpty && old.optJSONArray("repos")?.count == m.state.repos.count
                     try? fm.removeItem(at: v1.appendingPathExtension("migrated"))
                     try? fm.moveItem(at: v1, to: v1.appendingPathExtension("migrated"))
                 } catch {}
             }
         }
         out.repos = out.state.repos.map(parseRepo)
+        // A missing or partially decoded catalog is not evidence that subscriptions were deleted.
+        if complete, out.repos.allSatisfy({ $0.error == nil }), Set(out.repos.map(\.id)).count == out.repos.count {
+            let trusted = out.repos.filter { $0.trusted && $0.hasJar }
+            LocalJarAuthorization.reconcile(Dictionary(uniqueKeysWithValues: trusted.map { ($0.id, $0.config) }))
+        }
         return out
     }
 
@@ -395,6 +409,19 @@ final class TVBoxStore: ObservableObject {
             return Self.parseRepo(r)
         }
         record = repo.record
+        if let current = repos.first(where: { $0.id == record.id }) {
+            // A refresh must not undo a change of trust made while writing the file.
+            if current.record.trust != fresh.trust, record.trust == fresh.trust,
+               !current.trusted || current.config == repo.config {
+                record.trust = current.record.trust
+                repo = repo.with(record)
+            }
+            if current.hasJar, !repo.trusted || !repo.hasJar || (current.config != repo.config &&
+                LocalJarAuthorization.fingerprint(current.config) != LocalJarAuthorization.fingerprint(repo.config)) {
+                LocalJarAuthorization.setAllowed(false, for: current.id, config: current.config)
+            }
+            repo.jarAllowed = repo.trusted && repo.hasJar && LocalJarAuthorization.isAllowed(repo.id, config: repo.config)
+        }
         var alias: [String: String] = [:]
         if !record.legacy.isEmpty {
             // first refresh of a migrated config: keep what the user had switched off under the sites' real ids
@@ -479,18 +506,30 @@ final class TVBoxStore: ObservableObject {
     }
 
     /// The confirmation can outlive an import or a trust change. Only grant the exact config displayed.
-    func setJarAllowed(_ repo: TVBoxRepo, _ allowed: Bool, prewarm: Bool = false) {
+    func setJarAllowed(_ repo: TVBoxRepo, _ allowed: Bool, remember: Bool = false) {
         guard let i = repos.firstIndex(where: { $0.id == repo.id }),
               repos[i].config == repo.config, repos[i].hasJar else { return }
         if allowed {
             guard LocalJarHost.isAvailable, repo.trusted, repos[i].trusted,
                   repo.record.updatedAt == repos[i].record.updatedAt else { return }
         }
-        LocalJarAuthorization.setAllowed(allowed, for: repo.id, config: repo.config)
-        repos[i].jarAllowed = allowed && LocalJarAuthorization.isAllowed(repo.id, config: repo.config)
+        LocalJarAuthorization.setAllowed(allowed, for: repo.id, config: repo.config, remember: remember)
+        updateJarAccess(i, allowed && LocalJarAuthorization.isAllowed(repo.id, config: repo.config))
+    }
+
+    private func jarInvalidated(_ id: String) {
+        // An async notification may arrive after the user has already granted access again.
+        guard let i = repos.firstIndex(where: { $0.id == id }), repos[i].jarAllowed,
+              !LocalJarAuthorization.isAllowed(id, config: repos[i].config) else { return }
+        JarQuarkSession.invalidate(id, accountChanged: false)
+        updateJarAccess(i, false)
+    }
+
+    private func updateJarAccess(_ index: Int, _ allowed: Bool) {
+        repos[index].jarAllowed = allowed
         pushEngine()
-        Self.engine.restart(repo.id)
-        if prewarm, repos[i].jarAllowed { LocalJarHost.shared.startup?.begin() }
+        Self.engine.restart(repos[index].id)
+        meters.refreshStatus(repos[index].sites.map(\.uid).filter { meters.status[$0] != nil })
     }
 
     func setEnabled(_ repoId: String, _ uid: String, _ on: Bool) { setAllEnabled(repoId, [uid], on) }
@@ -517,9 +556,6 @@ final class TVBoxStore: ObservableObject {
            let repo = repos.first(where: { $0.id == repoId }), repo.jarAllowed, repo.enabled(uid) {
             let source = ref.repo.config.jarOf(ref.site)
             if (try? LocalJarAuthorization.verify(ref.repo, source: source)) != nil {
-                // Start only the bundled VM while the picker closes. Even a
-                // cached page must still enter the normal checked spider path.
-                if LocalJarHost.isAvailable { LocalJarHost.shared.startup?.begin() }
                 pick = JarConversionCache.Pick(repoID: repoId, source: source, api: ref.site.api)
                 JarConversionCache.recordSelection(repoID: repoId, source: source, api: ref.site.api)
             }

@@ -39,6 +39,8 @@ enum RestoredSourceSearch {
             var seen = Set(sources)
             for ref in TVBoxStore.shared.visibleSites(repo, adult: settings.unlocked) {
                 guard ref.site.searchable, ref.site.changeable, repo.block(ref.site.kind) == nil else { continue }
+                // Opening an ordinary video's source picker must not start a dormant JAR.
+                if current.tvboxUID == nil, ref.site.kind == .jar, TVBoxStore.engine.status(ref.uid) != .ready { continue }
                 let source = DramaSource.tvbox(ref.uid)
                 if seen.insert(source).inserted { sources.append(source) }
             }

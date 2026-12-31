@@ -20,14 +20,18 @@ final class JarVMStartup {
         return state == .idle
     }
 
-    func begin() {
+    func begin(authorization: LocalJarAuthorization.Verifier? = nil) {
         condition.lock()
         guard state == .idle else { condition.unlock(); return }
+        let finish: ((Bool) -> Void)?
+        do { finish = try authorization?.enter() }
+        catch { condition.unlock(); return }
         state = .starting
         condition.unlock()
         let thread = Thread { [self] in
             let began = ProcessInfo.processInfo.systemUptime
             let ok = start()
+            finish?(!ok)
             JarTiming.record(.vmStart, since: began, success: ok)
             condition.lock()
             state = ok ? .ready : .failed
@@ -213,12 +217,13 @@ final class LocalJarHost: JarHost {
     }
 
     /// Calls execute on SpiderSession's 8 MiB thread. Bound JVM pressure during multi-site searches.
-    func request(_ input: [String: Any], check: () throws -> Void) throws -> String {
+    func request(_ input: [String: Any], authorization: LocalJarAuthorization.Verifier,
+                 check: () throws -> Void) throws -> String {
         let json = String(decoding: try JSONSerialization.data(withJSONObject: input), as: UTF8.self)
         while slots.wait(timeout: .now() + .milliseconds(100)) != .success { try check() }
         defer { slots.signal() }
         try check()
-        let reply = try (adapter ?? Self.native)(json)
+        let reply = try authorization.run { try (adapter ?? Self.native)(json) }
         try check()
         return try Self.decode(reply, directMedia: input["command"] as? String == "directMedia")
     }

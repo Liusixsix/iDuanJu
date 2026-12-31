@@ -88,7 +88,9 @@ final class LocalJarSpider: Spider {
         do {
             let plugin = try host.archive.resolvePlugin(source, http: http, tag: tag, timeoutMs: LocalJarOperation.downloadMs) {
                 try check()
-                host.startup?.begin()
+                // Explicit one-session grants keep parallel startup. A remembered
+                // grant first verifies the exact archive, even when the URL is unchanged.
+                if !authorization.remembered { host.startup?.begin(authorization: authorization) }
             }
             jar = plugin.file
             sharedRuntime = plugin.sharedRuntime
@@ -99,6 +101,7 @@ final class LocalJarSpider: Spider {
         }
         file = jar
         try check()
+        host.startup?.begin(authorization: authorization)
         let scope = JarQuarkVault.Scope(repoID: repo.id, jar: jar.deletingPathExtension().lastPathComponent)
         self.scope = scope
         revocation = host.vault.revocation(scope)
@@ -129,7 +132,7 @@ final class LocalJarSpider: Spider {
     }
 
     private func scheduleConversion(_ conversion: JarConversionCache, jar: URL) {
-        conversion.schedule(host: host, jar: jar, api: site.api, source: source, config: repo.config, repoID: repo.id) { [weak self] in
+        conversion.schedule(host: host, jar: jar, api: site.api, source: source, config: repo.config, repoID: repo.id, authorization: authorization) { [weak self] in
             guard let self else { throw CancellationError() }
             try self.check()
         }
@@ -270,7 +273,7 @@ final class LocalJarSpider: Spider {
         do {
             func invoke(_ path: String?) throws -> String {
                 input["cloudAccounts"] = path
-                return try host.request(input) {
+                return try host.request(input, authorization: authorization) {
                     try self.check()
                     guard vault.version(scope).profile == version.profile else { throw CancellationError() }
                     if let preparing, self.activityStamp() != preparing { throw CancellationError() }
@@ -480,7 +483,7 @@ final class LocalJarSpider: Spider {
         defer { JarTiming.record(.address, since: started, success: recovered) }
         let answer = try JarPlayback.normalize(raw, flag: flag) { handle in
             try check()
-            let answer = try host.request(["command": "directMedia", "url": handle], check: check)
+            let answer = try host.request(["command": "directMedia", "url": handle], authorization: authorization, check: check)
             return try JarPlayback.direct(answer, allowed: JarProxy.publicMedia)
         }
         mediaSession = base["session"] as? String

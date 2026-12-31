@@ -90,7 +90,7 @@ private struct SitePickerRow: View {
     private var note: String? {
         if let block { return block.note }
         if ref.site.kind == .jar {
-            let state = meters.status[ref.uid] == .ready ? "本次已加载" : "本次已授权 · 点选加载"
+            let state = meters.status[ref.uid] == .ready ? "本次已加载" : "已授权 · 点选加载"
             return ref.site.searchable ? state : state + " · 不参与搜索"
         }
         if meters.status[ref.uid] == .ready { return "已加载" }

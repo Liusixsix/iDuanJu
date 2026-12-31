@@ -238,6 +238,53 @@ extension TVBoxHubTests {
         XCTAssertNil(hub.pickedJarStamp, "Permission alone must not reactivate an old selection")
     }
 
+    func testRememberedGrantReloadDoesNotPickSiteAndIgnoresLateInvalidation() async throws {
+        let store = TVBoxStore.shared
+        await store.ready()
+        let original = store.activeRepo?.id
+        let file = UUID().uuidString + ".json"
+        let text = #"{"spider":"https://test.invalid/a.jar","sites":[{"key":"demo","name":"测试","type":3,"api":"csp_Demo"}]}"#
+        guard case .imported(let repo) = try await store.importLocal(Data(text.utf8), fileName: file) else {
+            return XCTFail("Expected a local fixture")
+        }
+        defer {
+            store.remove(repo.id)
+            if let original { store.select(original) }
+        }
+        store.setTrust(repo.id, .trusted)
+        let uid = try XCTUnwrap(repo.sites.first).uid
+        store.setLastSite(repo.id, uid)
+        // Supply the grant directly so this test also covers simulators without the VM.
+        LocalJarAuthorization.setAllowed(true, for: repo.id, config: repo.config, remember: true)
+        await store.flushForBackup()
+        await store.reloadFromDisk()
+        let restored = try XCTUnwrap(store.activeRepo)
+        XCTAssertEqual(restored.id, repo.id)
+        XCTAssertTrue(restored.jarAllowed)
+        XCTAssertTrue(LocalJarAuthorization.isRemembered(repo.id, config: repo.config))
+        XCTAssertEqual(store.state.lastSite[repo.id], uid)
+        let hub = TVBoxHubModel()
+        hub.configChanged(to: TVBoxStore.stamp(restored))
+        XCTAssertNil(hub.pickedSite)
+        XCTAssertEqual(TVBoxStore.engine.status(uid), .idle)
+
+        let current = JarQuarkSession.revision(for: repo.id)
+        NotificationCenter.default.post(name: .localJarGrantInvalidated, object: repo.id)
+        XCTAssertEqual(store.activeRepo?.jarAllowed, true)
+        XCTAssertEqual(JarQuarkSession.revision(for: repo.id), current)
+        LocalJarAuthorization.setAllowed(false, for: repo.id, config: repo.config)
+        let revoked = JarQuarkSession.revision(for: repo.id)
+        NotificationCenter.default.post(name: .localJarGrantInvalidated, object: repo.id)
+        XCTAssertEqual(store.activeRepo?.jarAllowed, false)
+        XCTAssertGreaterThan(JarQuarkSession.revision(for: repo.id), revoked)
+
+        LocalJarAuthorization.setAllowed(true, for: repo.id, config: repo.config, remember: true)
+        let replacement = text.replacingOccurrences(of: "a.jar", with: "b.jar")
+        _ = try await store.importLocal(Data(replacement.utf8), fileName: file)
+        XCTAssertEqual(store.activeRepo?.jarAllowed, false)
+        XCTAssertFalse(LocalJarAuthorization.isAllowed(repo.id, config: repo.config))
+    }
+
     func testJarPromptRejectsChangedSiteConfigModeAndFailedGrant() {
         let config = TVBoxConfig(spider: "https://test.invalid/test.jar", sites: [
             TVBoxSite(key: "a", name: "A", type: 3, api: "csp_A"),

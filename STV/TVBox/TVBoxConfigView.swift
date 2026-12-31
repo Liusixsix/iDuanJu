@@ -266,7 +266,7 @@ struct TVBoxConfigView: View {
     }
 
     private static func trustNote(_ repo: TVBoxRepo) -> String {
-        let scripts = repo.hasJar ? "每次启动应用都需单独启用 JAR，取消信任会撤销授权" : "允许运行此配置中的脚本"
+        let scripts = repo.hasJar ? "JAR 需单独授权，取消信任会撤销授权" : "允许运行此配置中的脚本"
         guard !PythonRuntime.isAvailable, repo.sites.contains(where: { $0.site.kind == .py }) else { return scripts }
         return "\(scripts)（\(PythonRuntime.missingMessage)）"
     }
@@ -391,7 +391,7 @@ struct TVBoxConfigView: View {
     private static func date(_ ms: Int64) -> String { ms <= 0 ? "未更新" : clock.string(from: Date(timeIntervalSince1970: Double(ms) / 1000)) }
 }
 
-/// Saved logins remain manageable even before this launch's JAR permission is granted.
+/// Saved logins remain manageable even if JAR permission has been revoked.
 private struct DriveAccountSection: View {
     let repoID: String
     let hasJar: Bool
@@ -418,7 +418,7 @@ private struct DriveAccountSection: View {
     @ViewBuilder private var content: some View {
         let target = pending
         if hasJar || !entries.isEmpty {
-            DSSection("网盘登录", footer: "详情或播放时扫码，插件返回完整凭证后会分网盘存入本机钥匙串。同一订阅中使用相同 JAR 的站点可共用登录。重启后需重新授权 JAR 运行。", separatorInset: 58) {
+            DSSection("网盘登录", footer: "详情或播放时扫码，插件返回完整凭证后会分网盘存入本机钥匙串。同一订阅中使用相同 JAR 的站点可共用登录。网盘登录与 JAR 运行授权相互独立。", separatorInset: 58) {
                 if unavailable {
                     DSRow("暂时无法读取登录状态", icon: "exclamationmark.circle")
                 } else if entries.isEmpty {
@@ -482,7 +482,7 @@ private struct TVBoxSiteRow: View {
 
     private var note: String {
         if let block { return "\(block.note) · \(ref.site.api)" }
-        if ref.site.kind == .jar { return "本次已授权 · \(ref.site.api)" }
+        if ref.site.kind == .jar { return "已授权 · \(ref.site.api)" }
         return ref.site.api
     }
 }

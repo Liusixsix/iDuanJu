@@ -593,3 +593,44 @@ extension LocalJarTests {
         }
     }
 }
+
+extension LocalJarTests {
+    func testChangedRememberedJarIsBlockedBeforeVMOrPlugin() throws {
+        let startup = JarVMStartup { XCTFail("unexpected Java startup"); return true }
+        let host = LocalJarHost(directory: directory, startup: startup) { _ in XCTFail("unexpected plugin"); return "" }
+        let http = JarFixture.Stub { _ in JarFixture.jar() }
+        LocalJarAuthorization.setAllowed(true, for: id, config: config, remember: true)
+        let old = directory.appendingPathComponent(String(repeating: "a", count: 64) + ".jar")
+        try LocalJarAuthorization.verify(repo, source: config.spider, file: old)
+        let spider = try make(host, http)
+        XCTAssertTrue(startup.isIdle)
+        XCTAssertTrue(http.requests.isEmpty)
+        XCTAssertThrowsError(try spider.start(ext: ""))
+        XCTAssertEqual(http.requests.count, 1)
+        XCTAssertTrue(startup.isIdle)
+        XCTAssertFalse(LocalJarAuthorization.isAllowed(id, config: config))
+        XCTAssertTrue(LocalJarAuthorization.requiresConfirmation(id, config: config))
+    }
+
+    func testRememberedGrantOnlyStartsVMOnExplicitUseAfterDownload() throws {
+        let downloaded = DispatchSemaphore(value: 0)
+        let startup = JarVMStartup {
+            XCTAssertEqual(downloaded.wait(timeout: .now()), .success)
+            return true
+        }
+        let http = JarFixture.Stub { _ in downloaded.signal(); return JarFixture.jar() }
+        var calls = 0
+        let host = LocalJarHost(directory: directory, startup: startup) { _ in
+            calls += 1
+            return #"{"result":{}}"#
+        }
+        LocalJarAuthorization.setAllowed(true, for: id, config: config, remember: true)
+        XCTAssertTrue(LocalJarAuthorization.isRemembered(id, config: config))
+        let spider = try make(host, http)
+        XCTAssertTrue(startup.isIdle)
+        XCTAssertTrue(http.requests.isEmpty)
+        try spider.start(ext: "")
+        XCTAssertEqual(calls, 1)
+        XCTAssertTrue(LocalJarAuthorization.isRemembered(id, config: config))
+    }
+}
